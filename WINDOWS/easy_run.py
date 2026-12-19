@@ -89,7 +89,11 @@ except ImportError:                                # noqa: BLE001
     Image = None
 
 from bloxfish.config import Config, COOLDOWNS, FISHERMAN_LAYOUTS, VERSION  # noqa: E402
-from bloxfish.autocalibrate import AutoCalibrationSession  # noqa: E402
+from bloxfish.autocalibrate import (  # noqa: E402
+    AutoCalibrationSession,
+    minimize_for_observation,
+    restore_after_observation,
+)
 from bloxfish.engine import FishingEngine          # noqa: E402
 from bloxfish import vision                        # noqa: E402
 from bloxfish.routes import buying_enabled, npc_route_enabled  # noqa: E402
@@ -1074,6 +1078,8 @@ class Calibrator(ctk.CTkToplevel):
         self._auto_window = None
         self._auto_counts: dict[str, int] = {}
         self._auto_started_at = 0.0
+        self._auto_original_title: str | None = None
+        self._auto_minimized = False
         self._compact_calibration: bool | None = None
         # A practical first-run path. Optional regions and color capture stay
         # available but never block saving a working calibration.
@@ -1232,7 +1238,7 @@ class Calibrator(ctk.CTkToplevel):
         self.warn = ctk.CTkLabel(right, text="", text_color=DANGER,
                                  anchor="w", justify="left", wraplength=880,
                                  font=ctk.CTkFont(size=12, weight="bold"))
-        ctk.CTkButton(actions, text="Auto-calibrate", width=126, height=34,
+        ctk.CTkButton(actions, text="Auto-calibrate (45s)", width=150, height=34,
                       fg_color="#164b66", hover_color="#1d668a", text_color=TEXT,
                       border_width=1, border_color="#3c7796",
                       font=ctk.CTkFont(size=12, weight="bold"),
@@ -1732,6 +1738,18 @@ class Calibrator(ctk.CTkToplevel):
         # A closing editor asks the passive screen worker to exit and release
         # its capture handle; no worker is allowed to call Tk after this point.
         self._auto_cancel.set()
+        # If the calibration editor is closed during observation, do not leave
+        # the main application minimized on the taskbar.
+        if getattr(self, "_auto_minimized", False):
+            try:
+                self.master_app.title(self._auto_original_title or
+                                      "Blox Fruits Auto-Fisher")
+                self.master_app.deiconify()
+                self.master_app.lift()
+            except Exception:
+                pass
+            self._auto_minimized = False
+            self._auto_original_title = None
         # Close transient viewers before tearing down their owner/widgets.
         self._close_inspector()
         super().destroy()
@@ -1808,9 +1826,18 @@ class Calibrator(ctk.CTkToplevel):
             "Observing Roblox for 45 seconds. Keep the game visible; fish normally. "
             "No mouse or keyboard input will be sent.",
             ACCENT)
-        # Hide both calibration windows so they cannot cover the Roblox pixels.
-        self.withdraw()
-        self.master_app.withdraw()
+        # Keep a taskbar entry: withdrawing both windows looked like the
+        # application had closed, even though the observer was still running.
+        try:
+            self._auto_original_title = minimize_for_observation(
+                self.master_app, self)
+            self._auto_minimized = True
+        except Exception as exc:
+            self._set_interaction(
+                f"Could not minimize the calibration windows: {exc}. "
+                "The app has been restored and no calibration was changed.",
+                WARNING)
+            return
 
         def observe() -> None:
             from bloxfish.capture import Screen, find_game_window, focus_game_window
@@ -1861,20 +1888,32 @@ class Calibrator(ctk.CTkToplevel):
             detail = " · ".join(found) if found else "waiting for visible game UI"
             self._set_interaction(
                 f"Watching Roblox · about {remaining}s left · {detail}. "
-                "Keep fishing normally; do not cover the game.",
+                "The app is minimized to the taskbar while it observes.",
                 ACCENT)
+            # The taskbar tooltip/title remains useful when the main window is
+            # minimized and the progress editor is intentionally hidden.
+            try:
+                self.master_app.title(
+                    f"Fishing Macro - Auto-calibrating ({remaining}s left)")
+            except Exception:
+                pass
             self.after(500, self._poll_auto_calibration)
             return
 
-        # Restore the calibration UI only after the capture worker has closed
-        # its own screen handle. Toplevel is lifted last to remain accessible.
+        # Restore only after the capture worker has released its screen handle.
         try:
-            self.master_app.deiconify()
-            self.deiconify()
-            self.master_app.lift()
-            self.lift()
-        except Exception:
-            pass
+            if self._auto_minimized:
+                restore_after_observation(
+                    self.master_app, self, self._auto_original_title or
+                    "Blox Fruits Auto-Fisher")
+        except Exception as exc:
+            self._set_interaction(
+                f"Observation finished, but the app windows could not be restored: {exc}. "
+                "Select Fishing Macro from the Windows taskbar.",
+                WARNING)
+        finally:
+            self._auto_minimized = False
+            self._auto_original_title = None
 
         if self._auto_error:
             self._set_interaction(

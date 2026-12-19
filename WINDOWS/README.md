@@ -1,6 +1,6 @@
 # Fishing Macro
 
-**Version 1.8.3.4** reduces false Legacy menu detections when the rod name
+**Version 1.8.3.5** reduces false Legacy menu detections when the rod name
 and Mastery text are visible. You can keep your existing calibration.
 
 The macro can recover when it detects only part of the reel bar.

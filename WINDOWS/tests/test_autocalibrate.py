@@ -2,14 +2,45 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from bloxfish.autocalibrate import AutoCalibrationSession
+from bloxfish.autocalibrate import (
+    AutoCalibrationSession,
+    minimize_for_observation,
+    restore_after_observation,
+)
 from bloxfish.capture import Rect
 from bloxfish.config import Config
 from bloxfish.vision import BarGeometry, BiteMarker
+
+
+class AutoCalibrationWindowLifecycleTests(unittest.TestCase):
+    def test_observation_minimizes_to_taskbar_instead_of_hiding_root(self):
+        app = Mock()
+        editor = Mock()
+        app.title.return_value = "Blox Fruits Auto-Fisher"
+
+        original = minimize_for_observation(app, editor)
+
+        self.assertEqual(original, "Blox Fruits Auto-Fisher")
+        app.title.assert_any_call("Fishing Macro - Auto-calibration running")
+        app.iconify.assert_called_once_with()
+        app.withdraw.assert_not_called()
+        editor.withdraw.assert_called_once_with()
+
+    def test_observation_restores_both_windows_and_original_title(self):
+        app = Mock()
+        editor = Mock()
+
+        restore_after_observation(app, editor, "Blox Fruits Auto-Fisher")
+
+        app.title.assert_called_once_with("Blox Fruits Auto-Fisher")
+        app.deiconify.assert_called_once_with()
+        editor.deiconify.assert_called_once_with()
+        app.lift.assert_called_once_with()
+        editor.lift.assert_called_once_with()
 
 
 class AutoCalibrationTests(unittest.TestCase):

@@ -37,6 +37,39 @@ class AutoCalibrationReport:
         return tuple(self.counts)
 
 
+def minimize_for_observation(app_window, editor_window) -> str:
+    """Minimize the app to the taskbar while hiding the calibration overlay.
+
+    Withdrawing both windows makes the whole program look like it exited.
+    Iconifying the root keeps a visible taskbar entry while still allowing the
+    Roblox client to be captured without the app covering it.
+    """
+    original_title = app_window.title()
+    try:
+        app_window.title("Fishing Macro - Auto-calibration running")
+        app_window.iconify()
+        editor_window.withdraw()
+    except Exception:
+        # Do not strand the app hidden if Windows rejects a window-state change.
+        try:
+            app_window.title(original_title)
+            app_window.deiconify()
+            editor_window.deiconify()
+        except Exception:
+            pass
+        raise
+    return original_title
+
+
+def restore_after_observation(app_window, editor_window, original_title: str) -> None:
+    """Restore the app and calibration editor after the screen observer exits."""
+    app_window.title(original_title)
+    app_window.deiconify()
+    editor_window.deiconify()
+    app_window.lift()
+    editor_window.lift()
+
+
 class AutoCalibrationSession:
     """Collect stable detections from successive BGR screenshots.
 
