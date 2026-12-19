@@ -89,6 +89,7 @@ except ImportError:                                # noqa: BLE001
     Image = None
 
 from bloxfish.config import Config, COOLDOWNS, FISHERMAN_LAYOUTS, VERSION  # noqa: E402
+from bloxfish.autocalibrate import AutoCalibrationSession  # noqa: E402
 from bloxfish.engine import FishingEngine          # noqa: E402
 from bloxfish import vision                        # noqa: E402
 from bloxfish.routes import buying_enabled, npc_route_enabled  # noqa: E402
@@ -1062,6 +1063,17 @@ class Calibrator(ctk.CTkToplevel):
         self._guide_expanded = False
         self._guide_lines: list[int] = []
         self._interaction = "Choose a tool to begin."
+        # Auto-calibration runs as a passive screen observer on a worker thread.
+        # It never sends game input and never writes config.json automatically.
+        self._auto_cancel = threading.Event()
+        self._auto_worker: threading.Thread | None = None
+        self._auto_done = False
+        self._auto_error: str | None = None
+        self._auto_report = None
+        self._auto_frame = None
+        self._auto_window = None
+        self._auto_counts: dict[str, int] = {}
+        self._auto_started_at = 0.0
         self._compact_calibration: bool | None = None
         # A practical first-run path. Optional regions and color capture stay
         # available but never block saving a working calibration.
@@ -1220,6 +1232,11 @@ class Calibrator(ctk.CTkToplevel):
         self.warn = ctk.CTkLabel(right, text="", text_color=DANGER,
                                  anchor="w", justify="left", wraplength=880,
                                  font=ctk.CTkFont(size=12, weight="bold"))
+        ctk.CTkButton(actions, text="Auto-calibrate", width=126, height=34,
+                      fg_color="#164b66", hover_color="#1d668a", text_color=TEXT,
+                      border_width=1, border_color="#3c7796",
+                      font=ctk.CTkFont(size=12, weight="bold"),
+                      command=self.auto_calibrate).pack(side="right", padx=(7, 0))
         ctk.CTkButton(actions, text="Save calibration", width=142, height=34,
                       fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#07111f",
                       font=ctk.CTkFont(size=12, weight="bold"),
@@ -1712,6 +1729,9 @@ class Calibrator(ctk.CTkToplevel):
             self.destroy()
 
     def destroy(self) -> None:
+        # A closing editor asks the passive screen worker to exit and release
+        # its capture handle; no worker is allowed to call Tk after this point.
+        self._auto_cancel.set()
         # Close transient viewers before tearing down their owner/widgets.
         self._close_inspector()
         super().destroy()
@@ -1748,6 +1768,163 @@ class Calibrator(ctk.CTkToplevel):
                 self._inspector = ImageInspector(self, source, f"Reference example · {key}")
         except (OSError, ValueError) as exc:
             self._set_interaction(f"Reference image could not be opened: {exc}", WARNING)
+
+    # -- automatic calibration -------------------------------------------
+    def auto_calibrate(self) -> None:
+        """Observe the live game for 45 seconds and propose proven regions.
+
+        The game remains in its current state: this observer does not cast,
+        click, navigate menus, or type. The user should fish normally and open
+        NPC/craft screens manually during the window if those controls are to
+        be learned. The existing manual editor remains the fallback.
+        """
+        if self._auto_worker is not None and self._auto_worker.is_alive():
+            self._set_interaction("Auto-calibration is already running.", WARNING)
+            return
+        if not self.found or self.win is None:
+            self._set_interaction(
+                "Roblox was not positively identified. Start the Roblox client and Re-shoot first.",
+                WARNING)
+            return
+        if Image is None:
+            self._set_interaction(
+                "Pillow is unavailable, so the calibration screenshot cannot be displayed.",
+                WARNING)
+            return
+
+        self._close_inspector()
+        self._auto_cancel.clear()
+        self._auto_done = False
+        self._auto_error = None
+        self._auto_report = None
+        self._auto_frame = None
+        self._auto_window = None
+        self._auto_counts = {}
+        self._auto_started_at = time.perf_counter()
+        cfg_snapshot = deepcopy(self.cfg)
+        duration = 45.0
+
+        self._set_interaction(
+            "Observing Roblox for 45 seconds. Keep the game visible; fish normally. "
+            "No mouse or keyboard input will be sent.",
+            ACCENT)
+        # Hide both calibration windows so they cannot cover the Roblox pixels.
+        self.withdraw()
+        self.master_app.withdraw()
+
+        def observe() -> None:
+            from bloxfish.capture import Screen, find_game_window, focus_game_window
+
+            screen = Screen()
+            try:
+                window, found = find_game_window(cfg_snapshot.window_title, screen)
+                if not found:
+                    raise RuntimeError(
+                        "Roblox client window could not be found after hiding the editor.")
+                # Bring the real client forward; do not interact with the game.
+                focus_game_window(cfg_snapshot.window_title)
+                time.sleep(.35)
+                window, found = find_game_window(cfg_snapshot.window_title, screen)
+                if not found:
+                    raise RuntimeError("Roblox client window was lost before capture.")
+                session = AutoCalibrationSession(cfg_snapshot, cfg_snapshot.ui_layout)
+                deadline = time.perf_counter() + duration
+                while time.perf_counter() < deadline and not self._auto_cancel.is_set():
+                    frame = screen.grab(window)
+                    session.observe(frame)
+                    self._auto_counts = session.observed_counts
+                    self._auto_frame = frame
+                    self._auto_window = window
+                    if self._auto_cancel.wait(.25):
+                        break
+                self._auto_report = session.finish()
+            except Exception as exc:  # report the failure in the GUI thread
+                self._auto_error = str(exc)
+            finally:
+                screen.close()
+                self._auto_done = True
+
+        self._auto_worker = threading.Thread(
+            target=observe, name="FishingMacroAutoCalibration", daemon=True)
+        self._auto_worker.start()
+        self.after(350, self._poll_auto_calibration)
+
+    def _poll_auto_calibration(self) -> None:
+        """Refresh progress and apply proposals on the Tk main thread."""
+        if not self.winfo_exists():
+            return
+        if not self._auto_done:
+            elapsed = max(0.0, time.perf_counter() - self._auto_started_at)
+            remaining = max(0, int(45 - elapsed))
+            found = [f"{name}: {count}" for name, count in self._auto_counts.items()
+                     if count]
+            detail = " · ".join(found) if found else "waiting for visible game UI"
+            self._set_interaction(
+                f"Watching Roblox · about {remaining}s left · {detail}. "
+                "Keep fishing normally; do not cover the game.",
+                ACCENT)
+            self.after(500, self._poll_auto_calibration)
+            return
+
+        # Restore the calibration UI only after the capture worker has closed
+        # its own screen handle. Toplevel is lifted last to remain accessible.
+        try:
+            self.master_app.deiconify()
+            self.deiconify()
+            self.master_app.lift()
+            self.lift()
+        except Exception:
+            pass
+
+        if self._auto_error:
+            self._set_interaction(
+                f"Auto-calibration stopped: {self._auto_error} "
+                "Your previous calibration was not changed.",
+                WARNING)
+            return
+
+        report = self._auto_report
+        if report is None or not report.updates:
+            self._set_interaction(
+                "No controls had enough repeated visual evidence. Existing settings were left unchanged. "
+                "Open the reel, bite, Fisherman, or Craft screens and run Auto-calibrate again, "
+                "or use the manual controls.",
+                WARNING)
+            return
+
+        for path, value in report.updates.items():
+            section, field = path.split(".", 1)
+            setattr(getattr(self.cfg, section), field, value)
+
+        key_map = {
+            "detection.bar_search_left": "bar_search",
+            "detection.bite_left": "bite",
+            "detection.meter_left": "meter",
+            "detection.zone_track_left": "zone_track",
+            "shop.menu_left": "menu",
+            "shop.craft_btn_left": "craft_btn",
+            "shop.craft_button": "craft_button",
+        }
+        for path, key in key_map.items():
+            if path in report.updates:
+                self._reviewed.add(key)
+
+        frame = self._auto_frame
+        if frame is not None and self._auto_window is not None:
+            self.win = self._auto_window
+            self.found = True
+            self._shot = Image.fromarray(frame[:, :, ::-1])
+            self.zoom_shot_btn.configure(state="normal")
+            self._fit()
+            self._update_progress()
+
+        labels = ", ".join(report.counts) if report.counts else "none"
+        self._set_interaction(
+            f"Auto-calibration found: {labels}. {len(report.updates)} values proposed from "
+            f"{report.frames} frames. Review the outlines, then press Save calibration to keep them. "
+            "Unseen controls and your manual-only click points were preserved.",
+            SUCCESS)
+        self.redraw()
 
     # -- screenshot -------------------------------------------------------
     def shoot(self) -> None:
