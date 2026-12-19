@@ -1,5 +1,14 @@
 # Fishing Macro
 
+**Version 1.8.3.3** reduces false Legacy menu detections when the rod name
+and Mastery text are visible. You can keep your existing calibration.
+
+The macro can recover when it detects only part of the reel bar.
+Choose New or Legacy in calibration. Each layout keeps its
+own saved regions, click points, color samples, and fish template. Legacy adds
+fixed-slot NPC navigation and blue catch-card detection. Existing New calibration
+is preserved. See the calibration section in [GUIDE.html](../GUIDE.html#calibration).
+
 **Start with [GUIDE.html](../GUIDE.html)** after extracting the project. Open it
 in your browser for illustrated calibration, searchable fixes, and answers to
 the common questions from the fishing videos.
@@ -98,82 +107,27 @@ If the main hotkeys do not work, the window has buttons that do the same thing
 
 ## Calibrate controls
 
-### Multi-provider vision-assisted automatic calibration
-
-The calibration window includes **AI Auto-Calibrate** with selectable vision
-providers: **OpenRouter, Groq, OpenAI, Mistral, and Gemini**.
-OpenRouter defaults to its openrouter/free router, which selects an available
-model compatible with image input. Free routes still have usage limits and
-availability can change. Each cloud provider has a **Get key** shortcut and an
-editable model ID. Every provider requires its own API key and may require
-available quota or billing on its provider account.
-
-Each provider's API key is stored separately in the operating-system credential
-store, not in `config.json`, the repository, or logs. The original Gemini
-credential continues to work. Gemini uses the existing
-`FishingMacro.GeminiAutoCalibration` / `gemini-api-key` entry; other providers
-have their own credential-store entries. Keys are never shared across providers.
-
-When you start calibration, the app identifies the Roblox client window only.
-The **Record the Roblox client locally** option is enabled by default; it saves a
-5 FPS video under **Videos/FishingMacro** while the session runs. The recording
-uses its own capture thread, so waiting for an AI response does not pause the
-video. It writes only the game-client window, never the full desktop, and the
-video file stays on your PC and is never uploaded. The small guide notice remains
-inset from the top-right edge to avoid clipping on high-DPI displays.
-
-AI image analysis now runs **automatically with no per-frame button presses**.
-The first visible frame is analyzed immediately, meaningful scene changes are
-analyzed after a 15-second request cooldown, and an unchanged view is refreshed
-every 30 seconds. The optional **Capture current screen** button remains as an
-immediate manual override, but normal operation needs no repeated input. Every
-AI call sends one sampled still plus the bundled calibration reference sheet;
-the local MP4/AVI recording is never uploaded. Each automatic request uses the
-selected provider's quota and may incur charges on paid providers, so check the
-provider's pricing and balance before starting. AI candidates appear as separate
-amber dashed overlays:
-existing indicator positions remain unchanged unless you explicitly choose
-**Use AI candidate for selected**. The saved config changes only when you press
-**Save calibration**. To recapture evidence for a candidate, select it and press
-**Retake selected AI image**; a deliberate retake can replace that candidate while
-leaving its working saved placement alone. The live guide uses the notification window's measured dimensions and a larger
-right-edge safety margin to avoid clipping on high-DPI displays. If the selected
-provider reports a quota/credit error, the app automatically tries the **OpenRouter
-free vision route** only if you have already saved an OpenRouter API key in
-Windows Credential Manager. It never falls back automatically to a paid provider.
-If no OpenRouter key is saved, the guide tells you how to enable the fallback;
-existing calibration stays unchanged when an API request fails. The selected
-provider's key and the OpenRouter fallback key remain separate.
-
-The app refuses to upload a full-monitor fallback if it cannot identify the
-Roblox client, masks its own notification area before AI analysis, filters
-suggestions below the 68% review floor, rejects invalid coordinates, and ignores
-proposals that overlap the masked area. Individual still-image payloads are not
-saved as files; the optional local video is the only recording written to disk.
-Normally the selected cloud provider receives the still and bundled calibration
-reference sheet. If a quota/credit error triggers the configured fallback, that
-still is retried through OpenRouter's `openrouter/free` route instead. Review
-the relevant provider's data handling and usage limits, and keep API keys private.
-
-AI-suggested boxes and click points are only placed on the calibration canvas
-for review. **Nothing is written to `config.json` automatically.** Select each
-suggested control, check its reference image and alignment, correct anything
-that looks wrong, then click **Save calibration** yourself. If a provider fails
-or cannot confidently identify a visible target, the existing calibration remains
-unchanged for that target. Automatic analysis is safeguarded at 90 successful requests per session
-or one hour. If the request cap is reached or the provider fails, AI analysis
-pauses with an explanation while local video recording continues until you stop
-the session or the one-hour safeguard finalizes the video. Use **Stop & review**
-to finish early. Manual calibration, Re-shoot, and existing F2/F4 controls
-continue to work as before.
-
-
 Every position the bot uses is stored as a *fraction* of the game window, so it
 travels between machines — but the numbers it ships with were measured on one
 particular setup. If clicks are missing, calibrate once and you are done.
 
-Open **`easy_run.py` → Calibrate controls**. You get a screenshot of your game
-with the overlays grouped and color-coded:
+Open **`easy_run.py` → Calibrate controls**. Compare the pictures on the first
+visit with your Fisherman menu. **New** has icons beside choices. **Legacy**
+has centered text without icons.
+
+Each layout keeps separate calibration and an optional fish template. Existing
+flat configs become New. Legacy copies fishing regions and fishing color
+samples once, then keeps independent edits. Check its NPC and Craft controls.
+Rod slot, bait, selling, and cooldown choices apply to both layouts.
+
+Use **Change layout** in calibration or **Layout** in the idle Run Console.
+Unsaved edits offer Save, Discard, or Cancel. Close the editor before F2.
+**Check menu on screenshot** marks detected choices on captured pixels.
+Include all four main buttons and their outside edges. Legacy submenus leave
+some middle slots empty. The NPC push and straight alignment still apply.
+Full autonomous Legacy fishing remains to be verified.
+
+The screenshot overlays are grouped and color-coded:
 
 | Group | What it covers |
 |---|---|
@@ -441,10 +395,12 @@ positions before/after, expected centre, and tolerance. Include these in a repor
 | `NPC dialogue never opened` | Out of interaction range. On Update 30, make sure the button labels/icons are visible and not covered; on an older UI, calibrate the menu box. |
 | NPC menu is visibly open but the macro never chooses Shop | Update to the DPI-aware build and restart it. On a scaled 4K display, an older build could capture only the left logical half of Roblox while the menu sat in the physical right half. Keep **Menu buttons — area** around the full four-row / two-row menu envelope. |
 | `CRAFT window never opened` | The craft-button area is mis-calibrated, or another window overlaps it. |
+| Restocking stays on Basic Bait / Back and reports CRAFT did not close | The 1.8.2.1 fix distinguishes the Craft button from the yellow Fisherman name banner, keeps hovered action rows detectable, and allows a bounded settling interval after rendering. These corrections pass recorded-image and simulated routes; the reporter's exact intermittent failure is not yet live-confirmed. No color-sample workaround or config reset is required. |
 | Bot bites at nothing | The bite area reaches the player list in the top-right — shrink it, or remove red/pink cosmetics. |
 | Clicks land in the wrong place | Calibrate. The shipped positions assume a particular window size. |
 | Swims past treasure chests / never collects them | The default chest color may not match your screen's. In **Calibrate → 🎨 Advanced — colors**, capture **Treasure chest tile**. (On one tester's 80-second recording the default detector saw zero chests until this was captured.) |
 | Tracks but never quite settles, worse on small zones; or night confuses zone/ground | Turn on the **zone track** box (see *Calibrate controls*). |
+| F8 shows only part of a full reel bar | The opening fade could make the detector lock onto the filled progress section. The 1.8.2.1 fix measures the dim remainder too and protects captures from nested F8 graphics. Keep the complete track and progress strip inside your search box. |
 | `bar never appeared` while a reel bar is plainly on screen | A **color capture is off** (most often the reel-bar track). On the latest build captures can't cause this, but if you're on an older one, **Reset to default** the captured colors. Also check the **zone track** box isn't cutting off the thin progress strip. |
 | `[warn] the Zone track box did not contain a full reel bar` | Your zone track box is too tight (cutting the progress strip). Redraw it a little taller to include the strip, or untick it. The bot keeps fishing via the Reel bar band meanwhile. |
 | Hotkeys do nothing | Run `python easy_run.py` from an Administrator terminal, or use the on-screen buttons. |
@@ -455,9 +411,8 @@ positions before/after, expected centre, and tolerance. Include these in a repor
 Running `python run.py --debug` prints tracking error and progress during each
 reel, which is the fastest way to see what the bot thinks is happening.
 
-**See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)** for the full list of what
-throws the bot off — red/pink cosmetics and fruit auras near your head, a
-mis-cropped detection box, daytime glare, and the rest — with how to avoid each.
+See [troubleshooting in GUIDE.html](../GUIDE.html#faq) for red/pink cosmetics,
+fruit auras, detection boxes, daytime glare, and other common problems.
 The one-line version: plain avatar, no aura fruit, fish at night, calibrate once
 on your own machine, Roblox fullscreen and focused, hands off the mouse.
 
@@ -491,9 +446,7 @@ left or right, never stop it), which makes optimal control a closed-form
 switching curve. The bot measures its own acceleration live, so different rods
 self-correct.
 
-The long version — every measured constant, every color, and the reasoning
-behind each detector — is in [`docs/MECHANICS.md`](docs/MECHANICS.md). It is
-worth reading if you want to change anything.
+The implementation is organized as follows:
 
 ```
 bloxfish/

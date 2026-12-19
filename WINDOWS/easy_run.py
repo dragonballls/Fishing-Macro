@@ -25,7 +25,9 @@ import threading
 import time
 import tkinter as tk
 from dataclasses import replace
+from copy import deepcopy
 from pathlib import Path
+from tkinter import messagebox
 
 ROOT = Path(__file__).resolve().parent
 # The Linux launcher supplies its own asset root before importing this shared
@@ -86,13 +88,7 @@ try:
 except ImportError:                                # noqa: BLE001
     Image = None
 
-from bloxfish.config import Config, COOLDOWNS, VERSION  # noqa: E402
-from bloxfish.ai_calibration import (  # noqa: E402
-    GeminiCalibrationError, PROVIDERS, PROVIDER_CONFIGS, ScreenVideoRecorder,
-    analyze_screenshot_with_fallback, notice_x_position, capture_config_values,
-    get_saved_api_key, restore_config_values, save_api_key,
-    should_analyze_frame, should_replace_proposal,
-)
+from bloxfish.config import Config, COOLDOWNS, FISHERMAN_LAYOUTS, VERSION  # noqa: E402
 from bloxfish.engine import FishingEngine          # noqa: E402
 from bloxfish import vision                        # noqa: E402
 from bloxfish.routes import buying_enabled, npc_route_enabled  # noqa: E402
@@ -839,6 +835,18 @@ CALIB_IMAGE_ALIASES = {
     "dialogue": "popup",
 }
 
+LEGACY_NPC_REFERENCES = {
+    "popup": "popup",
+    "menu": "menu",
+    "learn": "learn_position",
+    "learn_click": "learn_position",
+    "craft_btn": "craft_btn",
+    "craft_plus": "craft_plus",
+    "craft_button": "craft_btn",
+    "craft_close": "craft_close",
+    "craft": "craft_btn",
+}
+
 GHOST = "#5b6169"
 
 
@@ -977,6 +985,41 @@ def _calib_image(key: str, width: int = 230, height: int = 180):
         return None
 
 
+class LayoutChooser(ctk.CTkToplevel):
+    def __init__(self, master, cfg, select):
+        super().__init__(master)
+        self.title("Fisherman dialogue")
+        self.configure(fg_color=APP_BG)
+        self.transient(master)
+        self.resizable(False, False)
+        ctk.CTkLabel(self, text="Which menu does your Fisherman show?", anchor="w",
+                     text_color=TEXT, font=ctk.CTkFont(size=20, weight="bold")).pack(
+                         fill="x", padx=22, pady=(18, 4))
+        ctk.CTkLabel(self, text="Talk to the Fisherman and compare the choices. Each layout keeps its own calibration.",
+                     text_color=MUTED, wraplength=460, justify="left", anchor="w").pack(fill="x", padx=22)
+        cards = ctk.CTkFrame(self, fg_color="transparent")
+        cards.pack(fill="x", padx=16, pady=14)
+        for column, (key, name) in enumerate(FISHERMAN_LAYOUTS.items()):
+            active = cfg.layout_chosen and key == cfg.ui_layout
+            card = ctk.CTkFrame(cards, fg_color=BG_CARD, border_width=1,
+                                border_color=ACCENT if active else BORDER, corner_radius=14)
+            cards.grid_columnconfigure(column, weight=1, uniform="layout")
+            card.grid(row=0, column=column, sticky="nsew", padx=5)
+            thumb = _calib_image(f"layout_{key}", 340, 150)
+            ctk.CTkLabel(card, image=thumb, text="", width=340, height=150).pack(padx=10, pady=(10, 2))
+            ctk.CTkLabel(card, text="Icons beside the choices" if key == "new" else "Centered text, no icons",
+                         text_color=TEXT).pack(padx=8, pady=4)
+            ctk.CTkButton(card, text=f"{name} (selected)" if active else f"Use {name}",
+                          fg_color=BG_CARD_RAISED, hover_color="#244767", text_color=TEXT,
+                          command=lambda k=key: select(k)).pack(fill="x", padx=12, pady=(3, 12))
+        ctk.CTkButton(self, text="Cancel", width=88, fg_color="transparent", border_width=1,
+                      border_color=BORDER, text_color=TEXT, command=self.destroy).pack(
+                          anchor="e", padx=22, pady=(0, 14))
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.grab_set()
+        self.lift()
+
+
 class Calibrator(ctk.CTkToplevel):
     """Line the bot's boxes and click points up with your own game UI.
 
@@ -990,8 +1033,11 @@ class Calibrator(ctk.CTkToplevel):
 
     def __init__(self, master, cfg: Config) -> None:
         super().__init__(master)
-        self.title("Calibrate")
+        self.title(f"Calibrate | {FISHERMAN_LAYOUTS[cfg.ui_layout]} Fisherman")
         self.cfg = cfg
+        self._saved_values = cfg.calibration_values()
+        self._template_edited = False
+        self.protocol("WM_DELETE_WINDOW", self.request_close)
         screen_width = int(self._reverse_window_scaling(self.winfo_screenwidth()))
         screen_height = int(self._reverse_window_scaling(self.winfo_screenheight()))
         self.geometry(f"{max(900, min(1440, screen_width - 60))}x"
@@ -1012,34 +1058,6 @@ class Calibrator(ctk.CTkToplevel):
         # user can refresh the game image without redoing their checklist, but
         # it never enters config.json and resets when this window is closed.
         self._reviewed: set[str] = set()
-        # Gemini auto-calibration runs in a cancellable worker. Results stay in
-        # memory until the user reviews them and presses Save calibration.
-        self._ai_running = False
-        self._ai_provider = "OpenRouter"
-        self._ai_stop_event = threading.Event()
-        self._ai_force_event = threading.Event()
-        self._ai_thread = None
-        self._ai_request_count = 0
-        self._ai_pending = {}
-        self._ai_evidence = {}
-        self._ai_applied: set[str] = set()
-        self._ai_retake_key: str | None = None
-        self._ai_apply_button = None
-        self._ai_retake_button = None
-        self._ai_default_shot = None
-        self._ai_default_win = None
-        # Proposed AI coordinates are preview-only until Save succeeds. Keep the
-        # earliest pre-AI value for every touched field so close-without-save
-        # can restore the live Config object as well as leaving disk unchanged.
-        self._ai_base_values = {}
-        self._ai_committed = False
-        self._ai_last_shot = None
-        self._ai_last_win = None
-        self._ai_toast = None
-        self._ai_toast_label = None
-        self._ai_capture_button = None
-        self._ai_stop_button = None
-        self._ai_overlay_rect = None
         self._color_reviewed: set[str] = set()
         self._guide_expanded = False
         self._guide_lines: list[int] = []
@@ -1052,7 +1070,9 @@ class Calibrator(ctk.CTkToplevel):
             "menu", "center", "craft_btn", "craft_plus", "craft_button",
             "craft_close",
         )
-        self._color_keys = tuple(key for key, _label, _desc in COLOR_ITEMS)
+        color_items = [item for item in COLOR_ITEMS
+                       if cfg.ui_layout != "legacy" or item[0] != "dialogue"]
+        self._color_keys = tuple(key for key, _label, _desc in color_items)
         # Set by shoot(). Until then there is nothing to draw against, and
         # every coordinate helper would raise on a missing attribute.
         self.win = None
@@ -1078,9 +1098,13 @@ class Calibrator(ctk.CTkToplevel):
         words.pack(side="left", padx=11)
         ctk.CTkLabel(words, text="Calibration workspace", text_color=TEXT,
                      anchor="w", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(words, text="Place regions and click points on a fresh Roblox screenshot.",
+        ctk.CTkLabel(words, text=f"{FISHERMAN_LAYOUTS[cfg.ui_layout]} Fisherman dialogue",
                      text_color=MUTED, anchor="w",
                      font=ctk.CTkFont(size=11)).pack(anchor="w")
+        if callable(getattr(master, "_choose_layout", None)):
+            ctk.CTkButton(brand, text="Change layout", width=105, height=29,
+                          fg_color=BG_CARD_RAISED, text_color=TEXT,
+                          command=master._choose_layout).pack(side="left", padx=6)
         progress_area = ctk.CTkFrame(head, fg_color="transparent")
         progress_area.pack(side="right", padx=18, pady=13)
         self.progress_text = ctk.CTkLabel(progress_area, text="0 / 12 core tools reviewed",
@@ -1129,6 +1153,10 @@ class Calibrator(ctk.CTkToplevel):
                          font=ctk.CTkFont(size=11, weight="bold"),
                          text_color=color).pack(side="left")
             for key, kind, _h, _f, label, _d, _i in entries:
+                if cfg.ui_layout == "legacy" and key == "popup":
+                    label = "Catch-card text area (Species + Weight)"
+                if cfg.ui_layout == "legacy" and key in ("menu_item1", "menu_item2", "menu_item3", "menu_last"):
+                    continue  # Legacy only clicks visibly occupied slots.
                 mark = "REGION" if kind == "box" else "CLICK"
                 row = ctk.CTkButton(
                     left, text=f"{mark}   {label}", anchor="w", height=38,
@@ -1147,7 +1175,7 @@ class Calibrator(ctk.CTkToplevel):
         ctk.CTkLabel(hdr, text="OPTIONAL COLOR SAMPLES", anchor="w",
                      font=ctk.CTkFont(size=11, weight="bold"),
                      text_color=COLOR_ACCENT).pack(side="left")
-        for key, label, _desc in COLOR_ITEMS:
+        for key, label, _desc in color_items:
             row = ctk.CTkButton(
                 left, text=f"SAMPLE   {label}", anchor="w", height=38,
                 corner_radius=10, fg_color="transparent", hover_color="#3c2345",
@@ -1192,10 +1220,6 @@ class Calibrator(ctk.CTkToplevel):
         self.warn = ctk.CTkLabel(right, text="", text_color=DANGER,
                                  anchor="w", justify="left", wraplength=880,
                                  font=ctk.CTkFont(size=12, weight="bold"))
-        ctk.CTkButton(actions, text="AI Auto-Calibrate", width=166, height=34,
-                      fg_color="#17466b", hover_color="#23628f", text_color=TEXT,
-                      font=ctk.CTkFont(size=12, weight="bold"),
-                      command=self._ai_prompt_key).pack(side="left", padx=(0, 8))
         ctk.CTkButton(actions, text="Save calibration", width=142, height=34,
                       fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#07111f",
                       font=ctk.CTkFont(size=12, weight="bold"),
@@ -1230,6 +1254,11 @@ class Calibrator(ctk.CTkToplevel):
             fg_color=BG_CARD_RAISED, hover_color="#203858", text_color=TEXT,
             state="disabled", command=self._inspect_reference)
         self.zoom_ref_btn.pack(side="left")
+        self.check_menu_btn = ctk.CTkButton(
+            inspect_bar, text="Check menu on screenshot", width=152, height=28,
+            fg_color=BG_CARD_RAISED, hover_color="#203858", text_color=TEXT,
+            command=self.check_menu)
+        self.check_menu_btn.pack(side="left", padx=(8, 0))
         # CTkCanvas is an internal renderer, not a public editing canvas.
         # In released CTk 5.2.2 its coords() discards the return value, breaking
         # hover, dragging, and saving. Native Canvas preserves pixel geometry
@@ -1297,31 +1326,6 @@ class Calibrator(ctk.CTkToplevel):
                                         font=ctk.CTkFont(size=11))
         self.guide_extra.grid(row=8, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 12))
         self.guide_extra.grid_remove()
-
-        # AI suggestions are separate from the current calibration shape. The
-        # existing indicator is never moved unless the user explicitly applies
-        # a candidate here, and the disk is only changed by Save calibration.
-        self.ai_candidate_frame = ctk.CTkFrame(det, fg_color=BG_CARD_RAISED, corner_radius=10)
-        self.ai_candidate_frame.grid(row=10, column=0, columnspan=2, sticky="ew",
-                                     padx=16, pady=(0, 12))
-        self.ai_candidate_frame.grid_columnconfigure(0, weight=1)
-        self.ai_candidate_note = ctk.CTkLabel(
-            self.ai_candidate_frame,
-            text="AI candidates appear here; your current placement stays unchanged until you choose one.",
-            anchor="w", justify="left", wraplength=700, text_color="#fbbf24",
-            font=ctk.CTkFont(size=11))
-        self.ai_candidate_note.grid(row=0, column=0, columnspan=2, sticky="ew",
-                                    padx=12, pady=(9, 5))
-        self._ai_apply_button = ctk.CTkButton(
-            self.ai_candidate_frame, text="Use AI candidate for selected", height=30,
-            fg_color="#17466b", hover_color="#23628f", text_color=TEXT,
-            state="disabled", command=self._ai_apply_selected)
-        self._ai_apply_button.grid(row=1, column=0, sticky="ew", padx=(10, 5), pady=(0, 9))
-        self._ai_retake_button = ctk.CTkButton(
-            self.ai_candidate_frame, text="Retake selected AI image", height=30,
-            fg_color=BG_CARD, hover_color="#203858", text_color=TEXT,
-            state="disabled", command=self._ai_retake_selected)
-        self._ai_retake_button.grid(row=1, column=1, sticky="ew", padx=(5, 10), pady=(0, 9))
 
         # Color-capture controls: shown only while an Advanced-color item is
         # picked. Grid-removed by default so the normal box/dot flow is unchanged.
@@ -1496,6 +1500,9 @@ class Calibrator(ctk.CTkToplevel):
     def _guide_for(self, key: str, kind: str, label: str, desc: str,
                    image_key: str, color: str, advanced: bool = False) -> None:
         """Populate the readable guide panel; no stored calibration is touched."""
+        legacy = self.cfg.ui_layout == "legacy"
+        if legacy and key == "popup":
+            label = "Catch-card text area (Species + Weight)"
         if advanced:
             do, avoid, check = COLOR_GUIDES.get(
                 key, ("Click the exact color the detector should recognise.",
@@ -1507,6 +1514,30 @@ class Calibrator(ctk.CTkToplevel):
                      "Use Reset to return to the built-in color. This does not move any click point or region.")
         else:
             guide = CALIB_GUIDES.get(key, {})
+            if key == "popup" and legacy:
+                guide = {
+                    "purpose": "Detect the Legacy blue catch card before the macro continues fishing or opens the NPC menu.",
+                    "do": "Capture the card after a catch. Frame both complete white lines, Species and Weight, with a small margin of blue panel on every side.",
+                    "avoid": "Do not include the player name above the panel, NPC choices, or broad areas of water. Do not cut off either text line.",
+                    "check": "Both detail lines fit at once. The detector checks their alignment and blue backing; it does not read the fish name or weight.",
+                }
+            elif key == "menu" and legacy:
+                image_key = "legacy/menu"
+                guide = {
+                    "purpose": "Read the centered choices on the Fisherman's Legacy menu.",
+                    "do": "Open the main dialogue and include all four buttons. Leave a small margin around their outside edges.",
+                    "avoid": "Keep the speech panel, rod name and Mastery text outside the box. Empty middle slots on the bait page are normal.",
+                    "check": "Check menu on screenshot should mark all four main choices, three in Shop or two on the bait page.",
+                }
+            elif key in ("learn", "learn_click") and self.cfg.ui_layout == "legacy":
+                guide = {
+                    "purpose": "Locate the Learn action when a recipe note appears.",
+                    "do": ("Frame the entire Learn button in the first dialogue row, where Shop appears on the main menu."
+                           if key == "learn" else
+                           "Place the point at the center of Learn in the first dialogue row, where Shop normally appears."),
+                    "avoid": "The reference shows the first-row position. Wait for the actual Learn prompt to verify its bounds.",
+                    "check": "The actual Learn button fits inside the region and its click point sits inside the button.",
+                }
             purpose = guide.get("purpose", desc)
             do = guide.get("do", "Move the selected control onto the matching game element.")
             avoid = guide.get("avoid", "Do not include unrelated UI or game scenery.")
@@ -1530,7 +1561,9 @@ class Calibrator(ctk.CTkToplevel):
         self._guide_expanded = False
         self.guide_extra.grid_remove()
         self.help_btn.configure(text="Show detailed guide")
-        self._reference_key = image_key
+        self._reference_key = (f"legacy/{LEGACY_NPC_REFERENCES[key]}"
+                               if self.cfg.ui_layout == "legacy" and key in LEGACY_NPC_REFERENCES
+                               else image_key)
         self._refresh_reference()
 
     def _refresh_reference(self) -> None:
@@ -1548,7 +1581,11 @@ class Calibrator(ctk.CTkToplevel):
             except Exception:                         # noqa: BLE001
                 pass
             self.d_img.image = img
-            self.d_img_note.configure(text="Reference example: align to the named game element, not to the cursor shown in any image.")
+            note = ("Position reference: Learn occupies the first row used by Shop. "
+                    "This capture shows Shop; verify against the actual Learn prompt."
+                    if self._reference_key == "legacy/learn_position" else
+                    "Reference example: align to the named game element, not to the cursor shown in any image.")
+            self.d_img_note.configure(text=note)
 
     def _toggle_guide(self) -> None:
         self._guide_expanded = not self._guide_expanded
@@ -1589,7 +1626,7 @@ class Calibrator(ctk.CTkToplevel):
             return
         _key, _kind, holder, fields, *_ = spec
         target = getattr(self.cfg, holder)
-        defaults = getattr(Config(), holder)
+        defaults = getattr(Config.layout_defaults(self.cfg.ui_layout), holder)
         for field in fields:
             setattr(target, field, getattr(defaults, field))
         if self.sel == "zone_track":
@@ -1633,824 +1670,48 @@ class Calibrator(ctk.CTkToplevel):
         pad = 16 if it["kind"] == "dot" else 8
         self.canvas.configure(cursor="fleur" if x0 - pad <= ev.x <= x1 + pad and y0 - pad <= ev.y <= y1 + pad else "crosshair")
 
-    # -- Gemini-assisted live calibration ---------------------------------
-    def _ai_prompt_key(self) -> None:
-        """Choose a vision provider and keep its API key in the OS credential store."""
-        if self._ai_running:
-            self._ai_toast_message(
-                f"{self._ai_provider} calibration is already active. Use the top-right notice to guide or stop it."
-            )
-            return
-
-        providers = list(PROVIDERS)
-        provider_var = tk.StringVar(
-            value=self._ai_provider if self._ai_provider in PROVIDERS else "OpenRouter")
-        key_holder = {"key": None}
-        key_urls = {
-            "Gemini": "https://aistudio.google.com/apikey",
-            "OpenRouter": "https://openrouter.ai/keys",
-            "Groq": "https://console.groq.com/keys",
-            "OpenAI": "https://platform.openai.com/api-keys",
-            "Mistral": "https://console.mistral.ai/api-keys/",
-        }
-        try:
-            key_holder["key"] = get_saved_api_key(provider_var.get())
-        except GeminiCalibrationError as exc:
-            from tkinter import messagebox
-            messagebox.showerror("API key storage", str(exc), parent=self)
-            return
-
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("AI Auto-Calibrate")
-        dialog.geometry("610x760")
-        dialog.minsize(570, 720)
-        dialog.resizable(True, True)
-        dialog.transient(self)
-        dialog.attributes("-topmost", True)
-        dialog.configure(fg_color=APP_BG)
-
-        shell = ctk.CTkFrame(dialog, fg_color=BG_CARD, corner_radius=16,
-                             border_width=1, border_color=BORDER)
-        shell.pack(fill="both", expand=True, padx=16, pady=16)
-        ctk.CTkLabel(shell, text="Multi-provider AI Auto-Calibrate", text_color=TEXT,
-                     font=ctk.CTkFont(size=19, weight="bold")).pack(
-                         anchor="w", padx=18, pady=(17, 6))
-        ctk.CTkLabel(
-            shell,
-            text=("Select an image-capable model provider. The app captures the Roblox "
-                  "client window and the bundled calibration references, then proposes "
-                  "visible controls for your review. Nothing is saved to calibration until "
-                  "you inspect the canvas and press Save calibration."),
-            text_color="#c5d7e9", justify="left", anchor="w", wraplength=510,
-            font=ctk.CTkFont(size=11),
-        ).pack(fill="x", padx=18, pady=(0, 10))
-        ctk.CTkLabel(
-            shell,
-            text=("Only individual still images you request are sent to the selected AI "
-                  "provider. API keys stay in Windows Credential Manager. The optional "
-                  "video below is stored locally and is never uploaded. Provider quotas "
-                  "and billing rules still apply."),
-            text_color="#fbbf24", justify="left", anchor="w", wraplength=510,
-            font=ctk.CTkFont(size=11, weight="bold"),
-        ).pack(fill="x", padx=18, pady=(0, 6))
-
-        record_video_var = tk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
-            shell,
-            text="Record Roblox locally and automatically analyze frames with AI",
-            variable=record_video_var,
-            text_color=TEXT,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            font=ctk.CTkFont(size=11, weight="bold"),
-        ).pack(fill="x", padx=18, pady=(2, 2))
-        ctk.CTkLabel(
-            shell,
-            text="Starts a local 5 FPS video and automatic AI analysis: the first frame, "
-                 "major screen changes, and periodic refresh frames are analyzed without "
-                 "button presses. Still frames use your provider quota; the video stays local.",
-            text_color=MUTED, justify="left", anchor="w", wraplength=510,
-            font=ctk.CTkFont(size=10),
-        ).pack(fill="x", padx=18, pady=(0, 7))
-
-        ctk.CTkLabel(shell, text="VISION PROVIDER", text_color=ACCENT,
-                     anchor="w", font=ctk.CTkFont(size=10, weight="bold")).pack(
-                         fill="x", padx=18, pady=(2, 3))
-        provider_menu = ctk.CTkOptionMenu(
-            shell, variable=provider_var, values=providers, height=36,
-            command=lambda value: provider_changed(value),
-        )
-        provider_menu.pack(fill="x", padx=18, pady=(0, 9))
-
-        ctk.CTkLabel(shell, text="MODEL ID (editable)", text_color=ACCENT,
-                     anchor="w", font=ctk.CTkFont(size=10, weight="bold")).pack(
-                         fill="x", padx=18, pady=(0, 3))
-        model_entry = ctk.CTkEntry(shell, height=36)
-        model_entry.insert(0, PROVIDER_CONFIGS[provider_var.get()]["model"])
-        model_entry.pack(fill="x", padx=18, pady=(0, 9))
-
-        key_label = ctk.CTkLabel(
-            shell, text="API KEY", text_color=ACCENT, anchor="w",
-            font=ctk.CTkFont(size=10, weight="bold"),
-        )
-        key_label.pack(fill="x", padx=18, pady=(0, 3))
-        key_entry = ctk.CTkEntry(
-            shell, placeholder_text="Paste API key for selected provider",
-            show="*", height=36,
-        )
-        key_entry.pack(fill="x", padx=18, pady=(0, 5))
-        saved_note = ctk.CTkLabel(shell, text="", text_color=SUCCESS,
-                                  anchor="w", justify="left", wraplength=510,
-                                  font=ctk.CTkFont(size=11))
-        saved_note.pack(fill="x", padx=18, pady=(0, 3))
-        error_label = ctk.CTkLabel(shell, text="", text_color=DANGER,
-                                   anchor="w", justify="left", wraplength=510,
-                                   font=ctk.CTkFont(size=11))
-        error_label.pack(fill="x", padx=18, pady=(0, 3))
-
-        actions = ctk.CTkFrame(shell, fg_color="transparent")
-        actions.pack(fill="x", padx=18, pady=(8, 14))
-
-        dialog_started = {"value": False}
-
-        def close_dialog() -> None:
-            if not dialog_started["value"]:
-                self._ai_retake_key = None
-            try:
-                dialog.grab_release()
-            except Exception:  # noqa: BLE001
-                pass
-            dialog.destroy()
-
-        def refresh_provider(provider: str) -> None:
-            name = provider if provider in PROVIDER_CONFIGS else provider_var.get()
-            model_entry.delete(0, "end")
-            model_entry.insert(0, PROVIDER_CONFIGS[name]["model"])
-            key_entry.configure(state="normal", show="*", placeholder_text="Paste API key for selected provider")
-            key_entry.delete(0, "end")
-            error_label.configure(text="")
-            key_label.configure(text="API KEY")
-            saved_button.configure(text="Use saved key & start")
-            save_button.configure(text="Save key & start", command=save_and_start)
-            get_button.configure(
-                text="Get key",
-                command=lambda: __import__("webbrowser").open(key_urls[provider_var.get()]),
-                state="normal",
-            )
-            try:
-                key_holder["key"] = get_saved_api_key(name)
-            except GeminiCalibrationError as exc:
-                key_holder["key"] = None
-                error_label.configure(text=str(exc))
-            if key_holder["key"]:
-                saved_note.configure(
-                    text=f"A saved {name} key is available (hidden). You can use it or replace it below.",
-                    text_color=SUCCESS,
-                )
-                saved_button.configure(state="normal")
-            else:
-                saved_note.configure(text=f"No saved {name} key found. Paste one below.", text_color=MUTED)
-                saved_button.configure(state="disabled")
-
-        def provider_changed(value: str) -> None:
-            refresh_provider(value)
-
-        def start_with(key: str | None) -> None:
-            provider = provider_var.get()
-            model = model_entry.get().strip() or PROVIDER_CONFIGS[provider]["model"]
-            if not key:
-                error_label.configure(text=f"Enter a {provider} API key or choose Use saved key.")
-                return
-            if not model:
-                error_label.configure(text="Enter a model ID that supports image input.")
-                return
-            dialog_started["value"] = True
-            record_video = bool(record_video_var.get())
-            close_dialog()
-            self._ai_begin(key or "", provider, model, record_video=record_video)
-
-        def start_saved() -> None:
-            start_with(key_holder.get("key"))
-
-        def save_and_start() -> None:
-            provider = provider_var.get()
-            candidate = key_entry.get().strip()
-            if not candidate:
-                error_label.configure(text=f"Enter a {provider} API key first.")
-                return
-            try:
-                save_api_key(candidate, provider)
-            except GeminiCalibrationError as exc:
-                error_label.configure(text=str(exc))
-                return
-            key_holder["key"] = candidate
-            start_with(candidate)
-
-        saved_button = ctk.CTkButton(
-            actions, text="Use saved key & start", width=154, height=34,
-            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#07111f",
-            command=start_saved,
-            state="normal" if key_holder["key"] else "disabled",
-        )
-        saved_button.pack(side="left", padx=(0, 7))
-        save_button = ctk.CTkButton(
-            actions, text="Save key & start", width=132, height=34,
-            fg_color="#17466b", hover_color="#23628f", text_color=TEXT,
-            command=save_and_start,
-        )
-        save_button.pack(side="left", padx=(0, 7))
-        get_button = ctk.CTkButton(
-            actions, text="Get key", width=94, height=34,
-            fg_color=BG_CARD_RAISED, hover_color="#203858", text_color=TEXT,
-            command=lambda: __import__("webbrowser").open(key_urls[provider_var.get()]),
-        )
-        get_button.pack(side="left", padx=(0, 7))
-        ctk.CTkButton(
-            actions, text="Cancel", width=70, height=34,
-            fg_color=BG_CARD_RAISED, hover_color="#203858",
-            command=close_dialog,
-        ).pack(side="right")
-
-        refresh_provider(provider_var.get())
-        key_entry.focus_set()
-
-    def _ai_make_toast(self) -> None:
-        """Create a guidance notice with extra inset from the screen's right edge."""
-        self._ai_close_toast()
-        toast = ctk.CTkToplevel(self)
-        toast.overrideredirect(True)
-        toast.attributes("-topmost", True)
-        toast.configure(fg_color=APP_BG)
-        toast.geometry("380x276")
-        toast.resizable(False, False)
-        outer = ctk.CTkFrame(toast, fg_color=BG_CARD, corner_radius=16,
-                             border_width=1, border_color="#2878a8")
-        outer.pack(fill="both", expand=True, padx=2, pady=2)
-        self._ai_toast_title = ctk.CTkLabel(
-            outer, text=f"{self._ai_provider.upper()} CALIBRATION · LIVE GUIDE",
-            text_color=ACCENT, anchor="w",
-            font=ctk.CTkFont(size=10, weight="bold"),
-        )
-        self._ai_toast_title.pack(anchor="w", padx=14, pady=(12, 3))
-        self._ai_toast_label = ctk.CTkLabel(
-            outer, text="Live monitor starting: sampling the Roblox client window…", text_color=TEXT,
-            justify="left", anchor="nw", wraplength=340,
-            font=ctk.CTkFont(size=11),
-        )
-        self._ai_toast_label.pack(fill="both", expand=True, padx=14, pady=(2, 8))
-        actions = ctk.CTkFrame(outer, fg_color="transparent")
-        actions.pack(fill="x", padx=12, pady=(0, 11))
-        self._ai_capture_button = ctk.CTkButton(
-            actions, text="Capture current screen", height=32, width=172,
-            fg_color="#17466b", hover_color="#23628f",
-            command=self._ai_request_capture,
-        )
-        self._ai_capture_button.pack(side="left", padx=(0, 8))
-        self._ai_stop_button = ctk.CTkButton(
-            actions, text="Stop & review", height=32, width=112,
-            fg_color=BG_CARD_RAISED, hover_color="#4c2a38",
-            command=self._ai_request_stop,
-        )
-        self._ai_stop_button.pack(side="right")
-        toast.update_idletasks()
-        # Position using the mapped window's actual dimensions rather than
-        # requested geometry: Windows DPI scaling can make those differ.
-        screen_width = max(320, int(toast.winfo_screenwidth()))
-        screen_height = max(240, int(toast.winfo_screenheight()))
-        width = min(380, max(300, screen_width - 72))
-        height = min(276, max(220, screen_height - 40))
-        toast.geometry(f"{width}x{height}+8+16")
-        toast.update_idletasks()
-        actual_width = max(1, int(toast.winfo_width()))
-        actual_height = max(1, int(toast.winfo_height()))
-        x = notice_x_position(screen_width, actual_width, right_inset=48, left_inset=8)
-        y = max(8, min(16, screen_height - actual_height - 8))
-        toast.geometry(f"+{x}+{y}")
-        toast.update_idletasks()
-        # Re-check after Tk applies geometry and use the final bounds to mask
-        # the notice out of screenshots submitted for analysis.
-        actual_width = max(1, int(toast.winfo_width()))
-        actual_height = max(1, int(toast.winfo_height()))
-        x = notice_x_position(screen_width, actual_width, right_inset=48, left_inset=8)
-        y = max(8, min(y, screen_height - actual_height - 8))
-        toast.geometry(f"+{x}+{y}")
-        toast.update_idletasks()
-        self._ai_toast = toast
-        self._ai_overlay_rect = (
-            int(toast.winfo_rootx()), int(toast.winfo_rooty()),
-            int(toast.winfo_width()), int(toast.winfo_height()),
-        )
-
-    def _ai_close_toast(self) -> None:
-        toast = getattr(self, "_ai_toast", None)
-        self._ai_toast = None
-        self._ai_toast_label = None
-        self._ai_toast_title = None
-        self._ai_capture_button = None
-        self._ai_stop_button = None
-        self._ai_overlay_rect = None
-        if toast is not None:
-            try:
-                if toast.winfo_exists():
-                    toast.destroy()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _ai_toast_message(self, message: str) -> None:
-        """Update the top-right notice only on the UI thread."""
-        label = getattr(self, "_ai_toast_label", None)
-        if label is None:
-            return
-        try:
-            if label.winfo_exists():
-                label.configure(text=message)
-            title = getattr(self, "_ai_toast_title", None)
-            if title is not None and title.winfo_exists():
-                title.configure(text=f"{self._ai_provider.upper()} CALIBRATION · LIVE GUIDE")
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _ai_dispatch_message(self, message: str) -> None:
-        try:
-            self.after(0, lambda m=message: self._ai_toast_message(m))
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _ai_request_capture(self) -> None:
-        if self._ai_running and getattr(self, "_ai_analysis_paused", False):
-            self._ai_toast_message(
-                "Automatic AI analysis is paused after a provider error or session safeguard. "
-                "The local video keeps recording; stop and review or restart AI calibration "
-                "after checking the provider key and quota."
-            )
-            return
-        if self._ai_running:
-            self._ai_force_event.set()
-            self._ai_toast_message(
-                f"Capture requested. Keep the relevant Roblox screen visible; "
-                f"the next {self._ai_provider} request will run when the safe cooldown allows."
-            )
-
-    def _ai_request_stop(self) -> None:
-        if self._ai_running:
-            self._ai_stop_event.set()
-            self._ai_toast_message("Stopping screenshot monitoring and finalizing the local recording…")
-            button = getattr(self, "_ai_stop_button", None)
-            if button is not None:
-                try:
-                    button.configure(state="disabled", text="Stopping…")
-                except Exception:  # noqa: BLE001
-                    pass
-        else:
-            self._ai_close_toast()
-
-    def _ai_begin(
-        self, api_key: str, provider: str = "Gemini", model: str | None = None,
-        *, record_video: bool = False,
-    ) -> None:
-        if self._ai_running:
-            return
-        if provider not in PROVIDER_CONFIGS:
-            raise GeminiCalibrationError("Choose a supported AI provider.")
-        if not (api_key or "").strip():
-            raise GeminiCalibrationError(f"No {provider} API key was provided.")
-        api_key = api_key or ""
-        model = (model or "").strip() or PROVIDER_CONFIGS[provider]["model"]
-        if self._ai_committed:
-            self._ai_base_values = {}
-            self._ai_committed = False
-        retake_key = self._ai_retake_key
-        self._ai_retake_key = None
-        self._ai_provider = provider
-        self._ai_record_video = bool(record_video)
-        self._ai_recording_path = None
-        self._ai_analysis_paused = False
-        self._ai_stop_event = threading.Event()
-        self._ai_force_event = threading.Event()
-        self._ai_running = True
-        self._ai_request_count = 0
-        # Keep previous candidates/evidence across sessions so a user can
-        # recapture an old target and compare it instead of losing earlier work.
-        self._ai_last_shot = None
-        self._ai_last_win = None
-        self._ai_make_toast()
-        self._ai_toast_message(
-            f"{provider} calibration is starting. Local video recording is "
-            f"{'ON' if self._ai_record_video else 'OFF'} and stays on this PC. "
-            "Automatic AI analysis is active: it inspects the initial frame, meaningful "
-            "screen changes, and periodic refresh frames without button presses. "
-            "Each still and the calibration references are sent to your chosen provider "
-            "and consume its quota. Only reviewed changes are saved to calibration."
-        )
-        try:
-            self.master_app.withdraw()
-        except Exception:  # noqa: BLE001
-            pass
-        self.withdraw()
-        try:
-            if self._ai_toast is not None:
-                self._ai_toast.lift()
-        except Exception:  # noqa: BLE001
-            pass
-        self._ai_thread = threading.Thread(
-            target=self._ai_worker, args=(api_key, provider, model, retake_key),
-            name="FishingMacro-AICalibration", daemon=True,
-        )
-        self._ai_thread.start()
-
-    @staticmethod
-    def _ai_mask_overlay(frame, win, overlay_rect):
-        """Mask the notice before upload; never show the assistant its own pixels."""
-        if overlay_rect is None:
-            return frame.copy(), None
-        try:
-            ox, oy, ow, oh = overlay_rect
-            x0 = max(0, ox - win.left)
-            y0 = max(0, oy - win.top)
-            x1 = min(win.width, ox + ow - win.left)
-            y1 = min(win.height, oy + oh - win.top)
-            if x1 <= x0 or y1 <= y0:
-                return frame.copy(), None
-            masked = frame.copy()
-            masked[y0:y1, x0:x1] = (18, 25, 38)
-            bounds = (x0 / win.width, y0 / win.height,
-                      x1 / win.width, y1 / win.height)
-            return masked, bounds
-        except Exception:  # noqa: BLE001
-            return frame.copy(), None
-
-    @staticmethod
-    def _ai_hits_mask(proposal, bounds) -> bool:
-        """Discard suggestions touching the masked notice area."""
-        if not bounds:
-            return False
-        x0, y0, x1, y1 = bounds
-        coords = proposal.get("coords", ())
-        if proposal.get("kind") == "dot" and len(coords) == 2:
-            x, y = coords
-            return x0 <= x <= x1 and y0 <= y <= y1
-        if proposal.get("kind") == "box" and len(coords) == 4:
-            left, top, right, bottom = coords
-            return left < x1 and right > x0 and top < y1 and bottom > y0
-        return True
-
-    def _ai_worker(self, api_key: str, provider: str, model: str,
-                   retake_key: str | None = None) -> None:
-        """Capture only a confirmed game window; throttle API calls and stop cleanly."""
-        from bloxfish.capture import Screen, find_game_window
-        from PIL import Image as PILImage
-
-        screen = None
-        recorder_thread = None
-        recording_state = {"path": None, "error": None}
-        proposals = dict(getattr(self, "_ai_pending", {}))
-        evidence = dict(getattr(self, "_ai_evidence", {}))
-        updated_keys: set[str] = set()
-        last_frame = None
-        last_win = None
-        error = None
-        requests_made = 0
-        started = time.monotonic()
-        last_request_at = 0.0
-        active_provider = provider
-        active_model = model
-        active_api_key = api_key
-        min_request_interval = 15.0
-        auto_refresh_interval = 30.0
-        max_requests = 90
-        deadline = started + 60 * 60
-        try:
-            screen = Screen()
-
-            if getattr(self, "_ai_record_video", False):
-                def record_game_window() -> None:
-                    """Record the identified Roblox client independently of AI HTTP calls."""
-                    record_screen = None
-                    recorder = ScreenVideoRecorder(fps=5.0)
-                    try:
-                        record_screen = Screen()
-                        while not self._ai_stop_event.is_set():
-                            rec_win, rec_found = find_game_window(self.cfg.window_title, record_screen)
-                            if not rec_found:
-                                recording_state["error"] = (
-                                    "Local recording stopped because the Roblox client window "
-                                    "could no longer be identified."
-                                )
-                                self._ai_dispatch_message(recording_state["error"])
-                                break
-                            rec_frame = record_screen.grab(rec_win)
-                            rec_frame, _ = self._ai_mask_overlay(
-                                rec_frame, rec_win, self._ai_overlay_rect
-                            )
-                            if recorder.path is None:
-                                recording_state["path"] = str(recorder.start(rec_frame))
-                                self._ai_dispatch_message(
-                                    "Local Roblox video recording started. The file stays on "
-                                    "this PC; AI automatically receives sampled stills, not the video."
-                                )
-                            else:
-                                recorder.write(rec_frame)
-                            time.sleep(0.2)
-                    except GeminiCalibrationError as exc:
-                        recording_state["error"] = str(exc)
-                        self._ai_dispatch_message(f"Local video recording failed: {exc}")
-                    except Exception as exc:  # noqa: BLE001
-                        recording_state["error"] = (
-                            f"Local recording failed safely ({type(exc).__name__})."
-                        )
-                        self._ai_dispatch_message(recording_state["error"])
-                    finally:
-                        try:
-                            saved_path = recorder.close()
-                            if saved_path is not None:
-                                recording_state["path"] = str(saved_path)
-                        except Exception as exc:  # noqa: BLE001
-                            recording_state["error"] = (
-                                f"The local video could not be finalized ({type(exc).__name__})."
-                            )
-                        if record_screen is not None:
-                            record_screen.close()
-
-                recorder_thread = threading.Thread(
-                    target=record_game_window,
-                    name="FishingMacro-LocalVideoRecording",
-                    daemon=True,
-                )
-                recorder_thread.start()
-
-            last_analyzed = None
-            last_cooldown_notice = 0.0
-            ai_paused = False
-            self._ai_analysis_paused = False
-
-            while not self._ai_stop_event.is_set():
-                now = time.monotonic()
-                if now >= deadline:
-                    error = (
-                        "The one-hour unattended recording safeguard was reached. "
-                        "The local video is being finalized safely."
-                    )
-                    break
-
-                if requests_made >= max_requests and not ai_paused:
-                    ai_paused = True
-                    self._ai_analysis_paused = True
-                    error = (
-                        "Automatic AI analysis reached the 60-request session safeguard. "
-                        "Local recording continues until you stop the session or the "
-                        "one-hour recording limit is reached."
-                    )
-                    self._ai_dispatch_message(error)
-
-                if ai_paused:
-                    # Keep the independent recorder alive even when an API errors
-                    # or the request cap is reached; do not silently end recording.
-                    self._ai_stop_event.wait(timeout=0.5)
-                    continue
-
-                win, found = find_game_window(self.cfg.window_title, screen)
-                if not found:
-                    error = (
-                        "The Roblox client window could not be identified. "
-                        "No full-desktop capture was used; the local recording is "
-                        "being finalized if one was started."
-                    )
-                    break
-
-                frame = screen.grab(win)
-                masked, mask_bounds = self._ai_mask_overlay(
-                    frame, win, self._ai_overlay_rect
-                )
-                last_frame, last_win = masked.copy(), win
-                now = time.monotonic()
-                elapsed = now - last_request_at
-                force = self._ai_force_event.is_set()
-                analyze_now = should_analyze_frame(
-                    last_analyzed,
-                    masked,
-                    elapsed_since_last_request=elapsed,
-                    min_request_interval=min_request_interval,
-                    refresh_interval=auto_refresh_interval,
-                    force=force,
-                )
-
-                if analyze_now:
-                    self._ai_force_event.clear()
-                    self._ai_dispatch_message(
-                        f"Automatic AI analysis {requests_made + 1}/{max_requests} "
-                        f"via {active_provider} is running.\\n\\n"
-                        "Local video recording continues independently. The provider receives "
-                        "a sampled still and the bundled calibration reference images, "
-                        "not the local video file."
-                    )
-                    try:
-                        previous_provider = active_provider
-                        result, active_provider, active_model, active_api_key = (
-                            analyze_screenshot_with_fallback(
-                                masked, active_api_key, ASSETS,
-                                timeout=35.0,
-                                provider=active_provider, model=active_model,
-                            )
-                        )
-                        self._ai_provider = active_provider
-                    except GeminiCalibrationError as provider_error:
-                        ai_paused = True
-                        self._ai_analysis_paused = True
-                        error = (
-                            f"Automatic AI analysis paused after {active_provider} failed: "
-                            f"{provider_error}\\nLocal video recording continues. "
-                            "Check the selected provider's key/quota or save an OpenRouter "
-                            "key to enable the free-route quota fallback."
-                        )
-                        self._ai_dispatch_message(error)
-                        continue
-                    except Exception as provider_error:  # noqa: BLE001
-                        ai_paused = True
-                        self._ai_analysis_paused = True
-                        error = (
-                            f"Automatic AI analysis paused safely "
-                            f"({type(provider_error).__name__}). Local video recording "
-                            "continues; review the provider settings and try again."
-                        )
-                        self._ai_dispatch_message(error)
-                        continue
-
-                    requests_made += 1
-                    last_request_at = time.monotonic()
-                    last_analyzed = masked.copy()
-                    if active_provider != previous_provider:
-                        self._ai_dispatch_message(
-                            f"{previous_provider} hit a quota/credit limit. "
-                            "Continuing with your saved OpenRouter/free vision route. "
-                            "No paid fallback provider was contacted."
-                        )
-
-                    for proposal in result.get("proposals", []):
-                        if self._ai_hits_mask(proposal, mask_bounds):
-                            continue
-                        key = proposal["key"]
-                        previous = proposals.get(key)
-                        explicit_retake = retake_key == key
-                        if should_replace_proposal(
-                            previous, proposal, force_retake=explicit_retake
-                        ):
-                            proposals[key] = proposal
-                            evidence[key] = {
-                                "shot": PILImage.fromarray(masked[:, :, ::-1].copy()),
-                                "win": win,
-                                "found": True,
-                                "state": result["screen_state"],
-                                "confidence": proposal["confidence"],
-                                "evidence": proposal["evidence"],
-                            }
-                            updated_keys.add(key)
-                            if explicit_retake:
-                                retake_key = None
-
-                    summary = result["summary"][:125]
-                    instruction = result["next_instruction"][:200]
-                    self._ai_dispatch_message(
-                        f"{summary}\\n\\nNEXT STEP\\n{instruction}\\n\\n"
-                        f"Reviewable targets found: {len(proposals)} unique controls · "
-                        f"automatic AI analyses {requests_made}/{max_requests}. "
-                        "AI will keep sampling meaningful changes and refresh frames "
-                        "automatically. Video remains local; suggestions stay provisional "
-                        "until you review and press Save calibration."
-                    )
-                elif force and elapsed < min_request_interval:
-                    wait = max(1, int(min_request_interval - elapsed))
-                    if now - last_cooldown_notice >= 1.0:
-                        self._ai_dispatch_message(
-                            f"Automatic analysis is running. Manual capture can run in "
-                            f"about {wait} seconds; the local recording continues."
-                        )
-                        last_cooldown_notice = now
-
-                time.sleep(0.65)
-        except GeminiCalibrationError as exc:
-            error = str(exc)
-        except Exception as exc:  # noqa: BLE001
-            error = f"Calibration stopped safely ({type(exc).__name__}). Check Roblox is open, then retry."
-        finally:
-            # Stop and finalize the local writer even on provider errors/timeouts.
-            self._ai_stop_event.set()
-            if recorder_thread is not None:
-                recorder_thread.join(timeout=10.0)
-                if recorder_thread.is_alive():
-                    recording_state["error"] = (
-                        "The local recording worker did not stop within 10 seconds; "
-                        "check the saved file before replaying it."
-                    )
-            if screen is not None:
-                screen.close()
-            recording_path = recording_state.get("path")
-            recording_error = recording_state.get("error")
-            self._ai_recording_path = recording_path
-            self._ai_request_count = requests_made
-            self._ai_pending = dict(proposals)
-            self._ai_evidence = dict(evidence)
-            try:
-                self.after(0, lambda: self._ai_finish(
-                    proposals, evidence, last_frame, last_win, error, requests_made,
-                    updated_keys, recording_path, recording_error
-                ))
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _ai_finish(
-        self, proposals, evidence, last_frame, last_win,
-        error: str | None, request_count: int,
-        updated_keys: set[str] | None = None,
-        recording_path: str | None = None,
-        recording_error: str | None = None,
-    ) -> None:
-        """Show separate AI candidates without changing the current calibration."""
-        # Restore the workspace only after capture stops, before touching its
-        # canvas. The notice stays topmost with the final summary until closed.
-        try:
-            self.master_app.deiconify()
-            self.deiconify()
-            self.lift()
-        except Exception:  # noqa: BLE001
-            pass
-        self._ai_running = False
-        self._ai_pending = dict(proposals)
-        self._ai_evidence = dict(evidence)
-        self._ai_last_shot = last_frame
-        self._ai_last_win = last_win
-        # A fresher candidate requires a fresh user decision; previously
-        # accepted coordinates remain in the preview until changed by hand.
-        for key in (updated_keys or set()):
-            self._ai_applied.discard(key)
-
-        # Keep the optional tight zone detector off unless the user already
-        # enabled it; auto-calibrating a box must never silently change behavior.
-        if last_frame is not None and last_win is not None:
-            self._shot = Image.fromarray(last_frame[:, :, ::-1])
-            self.win = last_win
-            self.found = True
-            try:
-                self.zoom_shot_btn.configure(state="normal")
-            except Exception:  # noqa: BLE001
-                pass
-
-        if proposals:
-            # Keep the current selection (especially after retakes) so the user
-            # compares new evidence with the unchanged working placement.
-            selected_key = self.sel if self.sel in proposals else next(iter(proposals))
-            self.select(selected_key)
-            self._set_interaction(
-                "AI suggestions are overlaid for review. Select each affected control, check the reference and position, then click Save calibration. No config file was written.",
-                SUCCESS,
-            )
-            result_line = f"Finished: {len(proposals)} unique control(s) suggested for review."
-            confidence_summary = ", ".join(
-                f"{key} {proposal['confidence']:.0%}"
-                for key, proposal in list(proposals.items())[:5]
-            )
-            result_line += (
-                f"\nModel-reported confidence (heuristic, not a probability): {confidence_summary}."
-                "\nVerify every overlay against the visible game UI. Nothing is saved until you press Save calibration."
-            )
-        else:
-            if last_frame is not None and last_win is not None:
-                self._fit()
-            result_line = "No candidates passed the 68% review floor plus visibility and geometry checks. Existing calibration was left unchanged."
-        if error:
-            result_line += "\n" + error
-        if recording_path:
-            result_line += (
-                f"\nLocal Roblox recording saved to: {recording_path}"
-                "\nThe video stayed on this PC. Only still images you requested were sent to the AI provider."
-            )
-        if recording_error:
-            result_line += f"\nLocal recording notice: {recording_error}"
-        result_line += (
-            f"\n{self._ai_provider} analyses used: {request_count}. "
-            "Select a control to compare its dashed amber AI candidate with the current placement. "
-            "Use AI candidate only when you choose it; Save calibration commits the chosen edits."
-        )
-        self._update_ai_candidate_controls()
-        self._ai_toast_message(result_line)
-        capture_button = getattr(self, "_ai_capture_button", None)
-        stop_button = getattr(self, "_ai_stop_button", None)
-        if capture_button is not None:
-            try:
-                capture_button.configure(state="disabled")
-            except Exception:  # noqa: BLE001
-                pass
-        if stop_button is not None:
-            try:
-                stop_button.configure(text="Close notice", state="normal",
-                                      command=self._ai_close_toast)
-            except Exception:  # noqa: BLE001
-                pass
-
     # -- read-only inspection ---------------------------------------------
+    def check_menu(self) -> None:
+        """Run exactly the runtime detector on original pixels, with no inputs or edits."""
+        from bloxfish.capture import Rect
+        from bloxfish.shop import ShopError, menu_rows_for_layout
+        self.canvas.delete("menu_check")
+        shot = getattr(self, "_shot", None)
+        if not self.found or shot is None or np is None:
+            self._set_interaction("Open the Fisherman dialogue in Roblox, then Re-shoot.", WARNING)
+            return
+        s = self.cfg.shop
+        crop = Rect(0, 0, *shot.size).sub(s.menu_left, s.menu_top, s.menu_right, s.menu_bottom)
+        if not (0 <= crop.left < crop.right <= shot.width and 0 <= crop.top < crop.bottom <= shot.height):
+            self._set_interaction("Move the NPC menu search area inside the screenshot.", WARNING)
+            return
+        try:
+            pixels = np.asarray(shot.crop((crop.left, crop.top, crop.right, crop.bottom)))[:, :, ::-1]
+            rows = menu_rows_for_layout(pixels, crop, self.cfg.ui_layout)
+        except ShopError as exc:
+            self._set_interaction(str(exc), WARNING)
+            return
+        for x, y in rows:
+            x, y = x * self.scale, y * self.scale
+            self.canvas.create_oval(x-6, y-6, x+6, y+6, outline=SUCCESS, width=3, tags="menu_check")
+        if rows:
+            self._set_interaction(f"{len(rows)} visible choices marked on this screenshot. The main Fisherman menu has four.", SUCCESS)
+        else:
+            self._set_interaction("No complete menu detected. Re-shoot an open menu and include all its button edges.", WARNING)
+
+    def can_leave(self) -> bool:
+        if self.cfg.calibration_values() == self._saved_values and not self._template_edited:
+            return True
+        answer = messagebox.askyesnocancel(
+            "Unsaved calibration", f"Save changes to your {FISHERMAN_LAYOUTS[self.cfg.ui_layout]} calibration?",
+            detail="Yes saves your edits. No discards them. Cancel keeps this editor open.", parent=self)
+        return self.save() if answer is True else answer is False
+
+    def request_close(self) -> None:
+        if self.can_leave():
+            self.destroy()
+
     def destroy(self) -> None:
-        # If the workspace is closed mid-session, do not leave the main setup
-        # window hidden. The worker is daemonized and will stop on this event.
-        try:
-            if getattr(self, "_ai_running", False):
-                self._ai_stop_event.set()
-                self.master_app.deiconify()
-        except Exception:  # noqa: BLE001
-            pass
-        # Stop screenshot monitoring before tearing down any Tk widgets.
-        try:
-            self._ai_stop_event.set()
-        except Exception:  # noqa: BLE001
-            pass
-        self._ai_close_toast()
-        # AI suggestions are provisional until cfg.save() succeeds. Roll them
-        # back on close, including when the outer Setup screen later saves its
-        # shared Config object. Explicit Save calibration clears this snapshot.
-        if self._ai_base_values and not self._ai_committed:
-            try:
-                restore_config_values(self.cfg, self._ai_base_values)
-            except Exception:  # noqa: BLE001
-                pass
-            self._ai_base_values = {}
         # Close transient viewers before tearing down their owner/widgets.
         self._close_inspector()
         super().destroy()
@@ -2533,8 +1794,6 @@ class Calibrator(ctk.CTkToplevel):
         if Image is None:
             return
         self._shot = Image.fromarray(shot[:, :, ::-1])
-        self._ai_default_shot = self._shot.copy()
-        self._ai_default_win = self.win
         self.zoom_shot_btn.configure(state="normal")
         self._fit()
         self._restore_review_snapshot(review_state)
@@ -2632,6 +1891,8 @@ class Calibrator(ctk.CTkToplevel):
         for title, icon, color, entries in CALIB_GROUPS:
             for entry in entries:
                 key, kind, _holder, fields, label = entry[:5]
+                if key not in self.buttons:
+                    continue
                 active = key == self.sel
                 col = color if active else GHOST
                 if kind == "box":
@@ -2670,44 +1931,8 @@ class Calibrator(ctk.CTkToplevel):
                     self.shapes[key] = {"kind": "dot", "id": oid, "label": tid,
                                         "tick": tick, "r": r, "entry": entry}
 
-        self._draw_ai_candidate_overlay()
         if self.pick == "fish_tpl":
             self._draw_template_overlay()
-
-    def _draw_ai_candidate_overlay(self) -> None:
-        """Draw a provisional AI candidate without moving the active indicator."""
-        key = self.sel
-        if not key or key in self._ai_applied or key not in self._ai_pending:
-            return
-        if self.win is None or self.scale <= 0:
-            return
-        proposal = self._ai_pending[key]
-        _title, _icon, _color, spec = _group_of(key)
-        if not spec:
-            return
-        coords = proposal.get("coords", ())
-        if proposal.get("kind") == "box" and len(coords) == 4:
-            x0, y0, x1, y1 = self._box_px(*coords)
-            self.canvas.create_rectangle(
-                x0, y0, x1, y1, outline="#f59e0b", width=2, dash=(6, 3))
-            self.canvas.create_text(
-                x0 + 4, max(10, y0 - 8),
-                text=f"AI candidate {proposal.get('confidence', 0):.0%} · not applied",
-                fill="#f59e0b", anchor="sw", font=("Segoe UI", 9, "bold"))
-        elif proposal.get("kind") == "dot" and len(coords) == 2:
-            x, y = self._dot_px(*coords)
-            r = self.DOT_R + 5
-            self.canvas.create_oval(
-                x - r, y - r, x + r, y + r,
-                outline="#f59e0b", width=2, dash=(5, 3))
-            self.canvas.create_line(x - r - 5, y, x + r + 5, y,
-                                   fill="#f59e0b", width=2)
-            self.canvas.create_line(x, y - r - 5, x, y + r + 5,
-                                   fill="#f59e0b", width=2)
-            self.canvas.create_text(
-                x + r + 5, y,
-                text=f"AI {proposal.get('confidence', 0):.0%} · not applied",
-                fill="#f59e0b", anchor="w", font=("Segoe UI", 9, "bold"))
 
     def _draw_template_overlay(self) -> None:
         """Magenta = the crop box you're capturing; green = where the saved
@@ -2724,10 +1949,9 @@ class Calibrator(ctk.CTkToplevel):
         # where does the saved template match right now?
         if self.cfg.detection.fish_tpl_on and np is not None and self._shot:
             try:
-                from bloxfish.config import CONFIG_PATH
                 import cv2
-                p = CONFIG_PATH.parent / "fish_template.png"
-                tpl = cv2.imread(str(p)) if p.exists() else None
+                data = self.cfg.template_bytes()
+                tpl = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
                 if tpl is not None:
                     shot_bgr = np.asarray(self._shot)[:, :, ::-1]
                     m = vision.find_fish_template(shot_bgr, tpl,
@@ -2751,7 +1975,6 @@ class Calibrator(ctk.CTkToplevel):
             return
         try:
             import cv2
-            from bloxfish.config import CONFIG_PATH
             arr = np.asarray(self._shot)[:, :, ::-1]     # BGR
             h, w = arr.shape[:2]
             cx, cy = self._tpl_center
@@ -2761,10 +1984,14 @@ class Calibrator(ctk.CTkToplevel):
             crop = arr[y0:y1, x0:x1]
             if crop.size == 0:
                 return
-            cv2.imwrite(str(CONFIG_PATH.parent / "fish_template.png"), crop)
+            ok, encoded = cv2.imencode(".png", crop)
+            if not ok:
+                raise ValueError("Could not encode this crop.")
+            self.cfg.stage_template(encoded.tobytes())
             self.cfg.detection.fish_tpl_on = True
-        except Exception:                              # noqa: BLE001
-            pass
+            self._template_edited = True
+        except (ValueError, cv2.error) as exc:
+            self._set_interaction(f"Could not capture the fish template: {exc}", WARNING)
 
     # -- selection --------------------------------------------------------
     def select(self, key: str) -> None:
@@ -2772,19 +1999,6 @@ class Calibrator(ctk.CTkToplevel):
         list stops responding and the tool looks frozen."""
         self.sel = key
         self.pick = None                       # leave color-pick mode
-        ai_evidence = getattr(self, "_ai_evidence", {}).get(key)
-        if ai_evidence:
-            self._shot = ai_evidence["shot"].copy()
-            self.win = ai_evidence["win"]
-            self.found = True
-            refresh_ai_shot = True
-        elif getattr(self, "_ai_default_shot", None) is not None:
-            self._shot = self._ai_default_shot.copy()
-            self.win = self._ai_default_win
-            self.found = True
-            refresh_ai_shot = True
-        else:
-            refresh_ai_shot = False
         self.color_frame.grid_remove()
         if key == "zone_track":
             self.ztrack_var.set(bool(self.cfg.detection.zone_track_on))
@@ -2802,89 +2016,13 @@ class Calibrator(ctk.CTkToplevel):
                 "Selected a click point — drag the large ring to the centre of the matching button.",
                 color)
         self._style_nav()
-        if refresh_ai_shot:
-            self._fit()
-        else:
-            self.redraw()
-        self._update_ai_candidate_controls()
-
-    def _update_ai_candidate_controls(self) -> None:
-        key = self.sel
-        has_candidate = bool(key and key in self._ai_pending)
-        applied = bool(key and key in self._ai_applied)
-        try:
-            self._ai_apply_button.configure(
-                state="normal" if has_candidate and not applied else "disabled",
-                text="AI candidate already applied" if applied
-                else "Use AI candidate for selected")
-            self._ai_retake_button.configure(
-                state="normal" if has_candidate and not self._ai_running else "disabled")
-            if has_candidate:
-                proposal = self._ai_pending[key]
-                self.ai_candidate_note.configure(
-                    text=(f"Amber dashed outline = new AI candidate for {key} "
-                          f"({proposal.get('confidence', 0):.0%} model-reported confidence). "
-                          "Existing placement stays unchanged until you apply it. "
-                          "Retake can replace this candidate; it never changes the saved placement by itself."),
-                    text_color="#fbbf24")
-            else:
-                self.ai_candidate_note.configure(
-                    text="No AI candidate for this control yet. Run AI Auto-Calibrate; existing placement is preserved.",
-                    text_color=MUTED)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _ai_apply_selected(self) -> None:
-        key = self.sel
-        proposal = self._ai_pending.get(key) if key else None
-        if not key or not proposal:
-            self._set_interaction("Choose a control with an AI candidate first.", WARNING)
-            return
-        if self._ai_running:
-            self._set_interaction("Wait for the active analysis to finish before applying a candidate.", WARNING)
-            return
-        spec = _group_of(key)[3]
-        if not spec:
-            self._set_interaction("This control cannot use an AI candidate.", WARNING)
-            return
-        kind, holder, fields = spec[1], spec[2], spec[3]
-        coords = proposal.get("coords", ())
-        target = getattr(self.cfg, holder)
-        if kind == "box" and len(fields) == 4 and len(coords) == 4:
-            self._ai_base_values = capture_config_values(
-                self.cfg, [f"{holder}.{field}" for field in fields],
-                self._ai_base_values)
-            for field, value in zip(fields, coords):
-                setattr(target, field, float(value))
-        elif kind == "dot" and len(fields) == 1 and len(coords) == 2:
-            self._ai_base_values = capture_config_values(
-                self.cfg, [f"{holder}.{fields[0]}"], self._ai_base_values)
-            setattr(target, fields[0], tuple(float(v) for v in coords))
-        else:
-            self._set_interaction("The suggestion did not match this control's expected geometry.", WARNING)
-            return
-        self._ai_applied.add(key)
         self.redraw()
-        self._update_coordinate_preview(key)
-        self._update_ai_candidate_controls()
-        self._set_interaction(
-            "AI candidate applied to the preview. Your previous saved calibration is untouched until you press Save calibration; closing without saving restores the prior values.",
-            SUCCESS)
-
-    def _ai_retake_selected(self) -> None:
-        key = self.sel
-        if not key or key not in self._ai_pending:
-            self._set_interaction("Select a control that has an AI candidate to retake.", WARNING)
-            return
-        if self._ai_running:
-            self._set_interaction("Wait for this AI session to finish before retaking a candidate.", WARNING)
-            return
-        self._ai_retake_key = key
-        self._ai_prompt_key()
 
     # -- Advanced: per-machine color capture ------------------------------
     def select_color(self, key: str) -> None:
         """Enter eyedropper mode for the color element `key`."""
+        if key not in self._color_keys:
+            return
         self.sel = None                        # turn off box/dot editing
         self.pick = key
         self.ztrack_frame.grid_remove()        # not a box selection
@@ -3005,7 +2143,8 @@ class Calibrator(ctk.CTkToplevel):
             return None
         try:
             rgb = np.asarray(self._shot).copy()          # RGB
-            mask = COLOR_MASK[self.pick](rgb[:, :, ::-1], self.cfg.colors)
+            mask_fn = COLOR_MASK[self.pick]
+            mask = mask_fn(rgb[:, :, ::-1], self.cfg.colors)
             tint = np.array([236, 72, 249], np.uint8)    # COLOR_ACCENT in RGB
             rgb[mask] = (rgb[mask] // 2 + tint // 2)      # blend so shape shows
             prev = Image.fromarray(rgb)
@@ -3130,22 +2269,24 @@ class Calibrator(ctk.CTkToplevel):
                 self.canvas.coords(it["tick"], x - r - 7, y, x - r - 1, y)
             self._place_text(it.get("label"), x + r + 7, y)
 
-    def save(self) -> None:
+    def save(self) -> bool:
         if self.sel:
             self._commit(self.sel)
         try:
-            self.cfg.save()
+            save_draft = getattr(self.master_app, "_save_calibration", None)
+            if callable(save_draft):
+                save_draft(self.cfg)
+            else:
+                self.cfg.save()
         except Exception as exc:                       # noqa: BLE001
             # Read-only folder, a cloud-sync client holding the file open, no
             # permission in Program Files... silently swallowing this was the
             # difference between "saved" and "saved nowhere".
             self.hint.configure(text=f"✖  Could not write config.json: {exc}",
                                 text_color="#ef476f")
-            return
-        # cfg.save() succeeded: accepted AI suggestions are now explicit user
-        # changes. Disarm preview rollback only after the write completes.
-        self._ai_committed = True
-        self._ai_base_values = {}
+            return False
+        self._saved_values = self.cfg.calibration_values()
+        self._template_edited = False
         count = sum(key in self._reviewed for key in self._core_keys)
         if count == len(self._core_keys):
             self._set_interaction("Calibration saved — all core tools were reviewed in this session.", SUCCESS)
@@ -3154,6 +2295,7 @@ class Calibrator(ctk.CTkToplevel):
                 f"Calibration saved — {count} of {len(self._core_keys)} core tools reviewed here. You can return anytime.",
                 SUCCESS)
         self.redraw()
+        return True
 
 
 # --------------------------------------------------------------------------
@@ -3741,15 +2883,66 @@ class App(ctk.CTk):
         advance()
 
     def _calibrate(self) -> None:
-        # One at a time. Two of these fight over withdrawing the main window
-        # for the screenshot, and each saves over the other's numbers.
-        win = getattr(self, "_calib", None)
-        if win is not None and win.winfo_exists():
-            win.deiconify()
-            win.lift()
-            win.focus_force()
+        if self._run_busy():
             return
-        self._calib = Calibrator(self, self.cfg)
+        for win in (getattr(self, "_layout_dialog", None), getattr(self, "_calib", None)):
+            if win is not None and win.winfo_exists():
+                win.deiconify()
+                win.lift()
+                return
+        if not self.cfg.layout_chosen:
+            self._choose_layout()
+            return
+        self._calib = Calibrator(self, deepcopy(self.cfg))
+
+    def _run_busy(self) -> bool:
+        return bool((self.engine and self.engine.running) or (self.worker and self.worker.is_alive()))
+
+    def _choose_layout(self) -> None:
+        if self._run_busy():
+            return
+        dialog = getattr(self, "_layout_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            return
+        editor = getattr(self, "_calib", None)
+        owner = editor if editor is not None and editor.winfo_exists() else self
+        self._layout_dialog = LayoutChooser(owner, self.cfg, self._select_layout)
+
+    def _select_layout(self, layout: str) -> None:
+        self._layout_dialog.destroy()
+        if self._run_busy():
+            return
+        editor = getattr(self, "_calib", None)
+        editing = editor is not None and editor.winfo_exists()
+        if self.cfg.layout_chosen and self.cfg.ui_layout == layout:
+            self._calibrate()
+            return
+        if editing and not editor.can_leave():
+            return
+        draft = deepcopy(self.cfg)
+        try:
+            draft.select_layout(layout)
+            self._save_calibration(draft)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Could not save layout", str(exc), parent=editor if editing else self)
+            return
+        if editing:
+            editor.destroy()
+        self._calibrate()
+
+    def _save_calibration(self, draft: Config) -> None:
+        if self._run_busy():
+            raise ValueError("Stop the current run before saving calibration.")
+        saved = deepcopy(self.cfg)
+        saved.copy_calibration_from(draft)
+        saved.save()
+        self.cfg.copy_calibration_from(saved)
+        draft.copy_calibration_from(saved)
+        if self.engine is not None:
+            self._refresh_before_start = True
+            self.layout_button.configure(text=f"Layout: {FISHERMAN_LAYOUTS[self.cfg.ui_layout]}")
+            self._log(f"[calibrate] {FISHERMAN_LAYOUTS[self.cfg.ui_layout]} profile saved for the next start.")
 
     def _open_preparation(self) -> None:
         """Open the checklist without applying or saving the setup form."""
@@ -4125,6 +3318,11 @@ class App(ctk.CTk):
         self.badge = ctk.CTkLabel(head, text="●  IDLE", text_color=MUTED,
                                   font=ctk.CTkFont(size=12, weight="bold"))
         self.badge.pack(side="right", padx=18)
+        self.layout_button = ctk.CTkButton(
+            head, text=f"Layout: {FISHERMAN_LAYOUTS[self.cfg.ui_layout]}", width=108,
+            fg_color=BG_CARD_RAISED, hover_color="#203858", text_color=TEXT,
+            command=self._choose_layout)
+        self.layout_button.pack(side="right")
 
         hotkeys = ctk.CTkFrame(shell, fg_color=BG_SOFT, corner_radius=14,
                                 border_width=1, border_color=BORDER)
@@ -4251,7 +3449,7 @@ class App(ctk.CTk):
                 # click-through X11 renderer before App is created.
                 path = DEBUG.arm(overlay_parent=self, show_overlay=True)
                 where = "hitboxes + log" if DEBUG.overlay_visible else "log"
-                self._log(f"[debug] ON ({where}) — writing {path}")
+                self._log(f"[debug] ON ({where}), {self.cfg.ui_layout} Fisherman layout | {path}")
         except Exception as exc:                       # noqa: BLE001
             self._log(f"[debug] could not toggle: {exc}")
 
@@ -4262,9 +3460,18 @@ class App(ctk.CTk):
         if eng.running or (self.worker and self.worker.is_alive()):
             self._stop()
             return
-        if self.worker and self.worker.is_alive():
-            self._log("[start] still starting — wait for the control-loop message")
-            return
+        for win in (getattr(self, "_layout_dialog", None), getattr(self, "_calib", None)):
+            if win is not None and win.winfo_exists():
+                self._log("[start] Close the calibration editor or layout chooser before starting.")
+                return
+        if getattr(self, "_refresh_before_start", False):
+            try:
+                eng.refresh_calibration()
+            except Exception as exc:
+                self._log(f"[start] Could not reload calibration: {exc}")
+                return
+            self._refresh_before_start = False
+        self.layout_button.configure(state="disabled")
         self.badge.configure(text="●  STARTING", text_color=WARNING)
         self.btn.configure(text="Pause  (F2)")
         self.stop_btn.configure(state="normal")
@@ -4287,6 +3494,7 @@ class App(ctk.CTk):
         except Exception as exc:                       # noqa: BLE001
             self._log(f"[start] worker stopped: {exc!r}")
         finally:
+            self.after(0, lambda: self.layout_button.configure(state="normal"))
             if self.engine.safety_stopped:
                 self.after(0, lambda: (
                     self.badge.configure(text="●  SAFETY STOPPED", text_color=DANGER),

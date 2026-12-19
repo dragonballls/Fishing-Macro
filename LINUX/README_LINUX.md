@@ -10,9 +10,40 @@ The detector, Update 30 NPC logic, safety watchdog, calibration workflow, and
 all four GUI pages are shared with the Windows build; Linux replaces only the
 window, focus, input, runtime-profile, and F8-overlay layers.
 
-## Current shared fix: 1.8.1.1.44
+## Shared core in 1.8.3.3
 
-Both Linux launchers use the same 1.8.1.1.44 core and version as Windows.
+The shared Legacy menu check reduces false detections when the rod name
+and Mastery text are visible. You can keep your existing calibration.
+
+The macro can recover during a fight if it initially detects only part of the reel bar.
+
+The shared 1.8.3.1 patch can cancel a stalled sale on its last verified Shop
+or Confirm page. A catch popup that fails to clear stops the NPC approach.
+
+Both Linux launchers use the same core and version as Windows. Release
+1.8.3 adds separate New/Legacy calibration profiles, Legacy NPC navigation,
+and Legacy catch-card detection with its own reference images. Calibrate
+both complete Species and Weight lines for Legacy. The detector checks the
+panel background automatically. New mode supports a yellow-header sample.
+Existing configs remain compatible. Live Sober validation is still pending.
+
+The earlier 1.8.2.1 reel-width and bait-restock corrections remain included below.
+
+The issue #53 correction measures the full reel width while its empty progress
+section is still dim, instead of locking onto the bright filled section. It
+also keeps low-progress reels present during that fade. These shared detector
+changes apply to Sober automatically. No config reset is required. Keep both
+ends of the track and the progress strip inside the calibrated search area.
+See [reel troubleshooting in GUIDE.html](../GUIDE.html#faq-reel-width).
+
+The issue #55 correction also uses this shared core: it distinguishes the
+Craft action from the Fisherman name banner, keeps hovered NPC rows visible
+to detection, gives page rendering and settling separate bounded budgets,
+and verifies each purchase before crediting bait. See
+[restock troubleshooting in GUIDE.html](../GUIDE.html#faq-restock-stuck).
+
+Earlier NPC and F8 corrections remain included:
+
 NPC rows require visible label/icon evidence; plain dark scenery cannot count
 as an open menu. Each action retry rechecks its source page, and a failed
 capture cannot confirm that dialogue closed. Optional catch-dialogue color
@@ -93,6 +124,23 @@ The copied pictures are only examples. Replace them with Sober-specific
 screenshots whenever the Android layout differs; doing so does not affect
 Windows. Calibration positions, detector regions, color samples, templates,
 and saved setup values are isolated in the Linux profile for the same reason.
+
+The shared GUI offers **New** and **Legacy** Fisherman layouts, with pictures
+on the first calibration visit. New has icons beside choices; Legacy uses centered
+text without icons. Use **Change layout** in calibration or the layout button in
+the idle Run Console. Close calibration before F2.
+
+Both calibrations live in Linux's config. Each keeps separate regions, click
+points, color samples, and an optional template. Legacy copies fishing calibration
+once; check its NPC and Craft controls. The templates are
+`LINUX/fish_template.png` for New and `LINUX/fish_template_legacy.png` for Legacy.
+A custom config keeps templates beside that file. Rod, bait, selling, and
+cooldown choices apply to both.
+
+**Check menu on screenshot** marks detected choices without sending game input.
+Expect four main choices, three in Shop, and two on bait/confirmation pages.
+Include the full column and outer edges, including Legacy's empty slots.
+The NPC push still applies. Live Legacy fishing on Sober remains unverified.
 
 Calibration includes **Zoom screenshot** and **Zoom reference** inspectors.
 Scroll over the image to zoom; drag to pan; use Fit, 1:1, or Escape.

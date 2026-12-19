@@ -64,8 +64,6 @@ jobs:
             "--collect-all", "pygetwindow",
             "--collect-all", "keyboard",
             "--collect-all", "PIL",
-            "--collect-all", "keyring",
-            "--collect-submodules", "keyring.backends",
             "--collect-submodules", "bloxfish",
             "WINDOWS/easy_run.py"
           )
