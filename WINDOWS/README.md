@@ -1,6 +1,6 @@
 # Fishing Macro
 
-**Version 1.8.3.3** reduces false Legacy menu detections when the rod name
+**Version 1.8.3.4** reduces false Legacy menu detections when the rod name
 and Mastery text are visible. You can keep your existing calibration.
 
 The macro can recover when it detects only part of the reel bar.
@@ -104,6 +104,24 @@ If the main hotkeys do not work, the window has buttons that do the same thing
 (a global hotkey needs administrator rights on Windows).
 
 ---
+
+## Automatic calibration
+
+The calibration workspace includes **Auto-calibrate**. It passively watches the
+visible Roblox client for 45 seconds and proposes regions only after the same
+visual element has been detected repeatedly. It does not move the mouse, press
+keys, cast, or navigate menus.
+
+For the best result, start the observer with Roblox open and visible, then fish
+normally so the reel, bite marker, and cast meter appear. Open the Fisherman
+menu or Craft window yourself during the observation period to let those
+regions be recognised too. A screen that never appears cannot be calibrated
+automatically; its existing settings are preserved.
+
+When the observer finishes, review the outlines in the calibration screenshot
+and press **Save calibration** to keep the proposed changes. Nothing is saved
+automatically. Manual dragging, the optional color samples, and the existing
+calibration controls remain available for anything the detector cannot prove.
 
 ## Calibrate controls
 
