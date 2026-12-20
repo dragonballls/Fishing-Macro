@@ -334,17 +334,26 @@ def _wait_for_parent_exit(pid: int, timeout: float = 60.0) -> bool:
         import ctypes
         from ctypes import wintypes
 
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         synchronize = 0x00100000
-        handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, pid)
+        handle = kernel32.OpenProcess(synchronize, False, pid)
         if not handle:
             # ERROR_INVALID_PARAMETER means the process has already exited.
-            return ctypes.windll.kernel32.GetLastError() == 87
+            return ctypes.get_last_error() == 87
         try:
-            result = ctypes.windll.kernel32.WaitForSingleObject(
+            result = kernel32.WaitForSingleObject(
                 handle, max(1, int(timeout * 1000)))
             return result == 0
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
