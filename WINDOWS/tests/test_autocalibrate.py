@@ -11,6 +11,8 @@ from bloxfish.autocalibrate import (
     auto_calibration_stage,
     minimize_for_observation,
     restore_after_observation,
+    updates_from_ai_regions,
+    ai_region_update_keys,
 )
 from bloxfish.capture import Rect
 from bloxfish.config import Config
@@ -56,6 +58,74 @@ class AutoCalibrationGuidanceTests(unittest.TestCase):
 
     def test_invalid_elapsed_time_defaults_to_fishing_instructions(self):
         self.assertEqual(auto_calibration_stage("not-a-time")[0], "FISHING")
+
+
+class AIAutoCalibrationProposalTests(unittest.TestCase):
+    @staticmethod
+    def proposal(key, stage, bounds, confidence=0.92):
+        return SimpleNamespace(
+            key=key, stage=stage, bounds=bounds, confidence=confidence,
+            evidence="test evidence from the expected visible control")
+
+    def test_ai_regions_map_to_five_reviewable_search_regions(self):
+        proposals = [
+            self.proposal("reel_bar", "FISHING", (.12, .42, .88, .56)),
+            self.proposal("bite_marker", "FISHING", (.48, .35, .52, .41)),
+            self.proposal("cast_meter", "FISHING", (.49, .25, .51, .42)),
+            self.proposal("fisherman_menu", "FISHERMAN", (.66, .40, .84, .72)),
+            self.proposal("craft_button", "CRAFT", (.41, .68, .60, .73)),
+        ]
+        updates = updates_from_ai_regions(proposals, 960, 540)
+
+        self.assertIn("detection.bar_search_left", updates)
+        self.assertIn("detection.bite_left", updates)
+        self.assertIn("detection.meter_left", updates)
+        self.assertIn("shop.menu_left", updates)
+        self.assertIn("shop.craft_btn_left", updates)
+        self.assertIn("shop.craft_button", updates)
+        self.assertNotIn("shop.craft_plus", updates)
+        self.assertNotIn("shop.craft_close", updates)
+        self.assertEqual(
+            set(ai_region_update_keys(updates)),
+            {"bar_search", "bite", "meter", "menu", "craft_btn"},
+        )
+        self.assertGreaterEqual(
+            updates["detection.bite_right"] - updates["detection.bite_left"], .44)
+        self.assertGreaterEqual(
+            updates["detection.meter_right"] - updates["detection.meter_left"], .56)
+        self.assertGreaterEqual(
+            updates["detection.meter_bottom"] - updates["detection.meter_top"], .50)
+        self.assertAlmostEqual(updates["shop.craft_button"][0], .505, places=3)
+        self.assertAlmostEqual(updates["shop.craft_button"][1], .705, places=3)
+
+    def test_one_clear_high_confidence_image_can_create_a_reviewable_region(self):
+        proposal = self.proposal("fisherman_menu", "FISHERMAN", (.65, .40, .84, .72))
+        updates = updates_from_ai_regions([proposal], 1920, 1080)
+        self.assertIn("shop.menu_left", updates)
+        self.assertGreater(updates["shop.menu_right"], updates["shop.menu_left"])
+
+    def test_wrong_stage_low_confidence_and_malformed_boxes_are_rejected(self):
+        proposals = [
+            self.proposal("reel_bar", "CRAFT", (.12, .42, .88, .56)),
+            self.proposal("craft_button", "FISHERMAN", (.41, .68, .60, .73)),
+            self.proposal("bite_marker", "FISHING", (.48, .35, .52, .41), .20),
+            self.proposal("cast_meter", "FISHING", (.9, .1, .1, .2)),
+        ]
+        self.assertEqual(updates_from_ai_regions(proposals, 960, 540), {})
+
+    def test_ai_boxes_are_clamped_and_small_search_regions_expanded(self):
+        proposals = [
+            self.proposal("craft_button", "CRAFT", (.96, .94, .999, .989)),
+        ]
+        updates = updates_from_ai_regions(proposals, 960, 540)
+        self.assertIn("shop.craft_btn_left", updates)
+        self.assertGreaterEqual(updates["shop.craft_btn_left"], 0.0)
+        self.assertLessEqual(updates["shop.craft_btn_right"], 1.0)
+        self.assertLessEqual(updates["shop.craft_btn_bottom"], 1.0)
+
+    def test_invalid_window_dimensions_return_no_ai_proposals(self):
+        proposal = self.proposal("reel_bar", "FISHING", (.12, .42, .88, .56))
+        self.assertEqual(updates_from_ai_regions([proposal], 100, 80), {})
 
 
 class AutoCalibrationTests(unittest.TestCase):
