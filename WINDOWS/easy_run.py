@@ -3916,6 +3916,14 @@ class App(ctk.CTk):
             fg_color=BG_CARD_RAISED, hover_color="#203858", text_color=TEXT,
             command=self._choose_layout)
         self.layout_button.pack(side="right")
+        # Keep update access visible after leaving the setup form.
+        self.update_button = ctk.CTkButton(
+            head, text=self._update_button_text(), width=148, height=32,
+            fg_color="#174a3a", hover_color="#21644d",
+            border_width=1, border_color="#32765b", text_color=TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_update_button)
+        self.update_button.pack(side="right", padx=(0, 10))
 
         hotkeys = ctk.CTkFrame(shell, fg_color=BG_SOFT, corner_radius=14,
                                 border_width=1, border_color=BORDER)
