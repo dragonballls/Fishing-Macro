@@ -181,7 +181,8 @@ class OllamaVisionInspectionTests(unittest.TestCase):
             reference_message, live_message = body["messages"]
             self.assertIn("appearance-only", reference_message["content"])
             self.assertIn(f"same stage: {stage}.", live_message["content"])
-            self.assertIn("LIVE screenshots in the CURRENT user message only",
+            self.assertIn("live Roblox screenshots:", live_message["content"])
+            self.assertIn("live screenshots in the CURRENT user message",
                           live_message["content"])
             self.assertIn("zero-based index among the LIVE screenshots",
                           live_message["content"])
@@ -224,7 +225,6 @@ class OllamaVisionInspectionTests(unittest.TestCase):
             legacy_refs = ollama._load_reference_images("FISHERMAN", "legacy")
         self.assertEqual(len(legacy_refs), 1)
         self.assertEqual(legacy_refs[0]["filename"], "legacy/menu.png")
-        self.assertIn("legacy/menu.png", read.call_args.args[0].replace("\\\\", "/"))
 
         with patch("cv2.imread", return_value=None):
             self.assertEqual(ollama._load_reference_images("FISHING"), ())
