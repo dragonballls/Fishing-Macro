@@ -1,9 +1,10 @@
-"""Optional, loopback-only Ollama integration for local calibration guidance.
+"""Optional, loopback-only Ollama visual proposals for calibration.
 
-The deterministic OpenCV detectors remain authoritative for coordinates. The
-local vision model only describes the currently visible game screen and gives
-the user a next step; its prose is validated and it cannot edit configuration.
-No API keys, cloud endpoints, model downloads, or remote hosts are used.
+OpenCV detections remain preferred. The local vision model can propose search
+regions from stage-labelled screenshots; every proposal is normalized,
+validated, and reviewed in the calibration editor before it is saved. The
+model cannot create arbitrary click points or send game input. No cloud
+endpoints, model downloads, or remote hosts are used.
 """
 from __future__ import annotations
 
@@ -99,6 +100,8 @@ class OllamaVisionReport:
     next_instruction: str
     regions: tuple[OllamaRegionProposal, ...] = ()
     frame_states: tuple[tuple[int, str], ...] = ()
+    diagnostics: str = ""
+    request_count: int = 0
 
 
 def _normalise_model_name(name: str) -> str:
@@ -289,79 +292,242 @@ _STAGE_NAMES = {"FISHING", "FISHERMAN", "CRAFT"}
 
 
 def _valid_region_bounds(key: str, bounds: tuple[float, float, float, float]) -> bool:
-    """Reject implausible model boxes before they can reach calibration."""
+    """Reject degenerate boxes without assuming one exact Roblox UI scale."""
     left, top, right, bottom = bounds
     width, height = right - left, bottom - top
-    if width <= 0 or height <= 0 or width > .98 or height > .98:
+    if width <= 0 or height <= 0 or width > .99 or height > .99:
         return False
     ratio = width / max(height, 1e-9)
     if key == "reel_bar":
-        return width >= .16 and height >= .012 and ratio >= 2.0
+        return width >= .10 and height >= .006 and ratio >= 1.8
     if key == "bite_marker":
-        return .002 <= width <= .18 and .006 <= height <= .24
+        return .0015 <= width <= .25 and .004 <= height <= .30
     if key == "cast_meter":
-        return width <= .12 and height >= .035 and height / max(width, 1e-9) >= 1.5
+        return width <= .18 and height >= .025 and height / max(width, 1e-9) >= 1.2
     if key == "fisherman_menu":
-        return width >= .08 and height >= .05 and width <= .92 and height <= .85
+        return width >= .05 and height >= .03 and width <= .98 and height <= .92
     if key == "craft_button":
-        return width >= .08 and height >= .01 and 1.2 <= ratio <= 12.0
+        return width >= .05 and height >= .008 and .9 <= ratio <= 16.0
     return False
+
+
+_REGION_KEY_ALIASES = {
+    "reel bar": "reel_bar",
+    "reel_bar": "reel_bar",
+    "bite marker": "bite_marker",
+    "bite_marker": "bite_marker",
+    "cast meter": "cast_meter",
+    "cast_meter": "cast_meter",
+    "fisherman menu": "fisherman_menu",
+    "fisherman_menu": "fisherman_menu",
+    "menu": "fisherman_menu",
+    "craft button": "craft_button",
+    "craft_button": "craft_button",
+}
+
+
+def _canonical_region_key(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    key = " ".join(value.casefold().replace("-", " ").split())
+    key = key.replace(" ", "_") if key in {
+        "reel bar", "bite marker", "cast meter", "fisherman menu", "craft button"
+    } else key
+    return _REGION_KEY_ALIASES.get(key)
+
+
+def _normalise_model_bounds(item: dict[str, Any],
+                            frame_size: tuple[int, int]) -> tuple[float, float, float, float] | None:
+    """Normalize Qwen's absolute bbox_2d pixels and explicit alternate formats."""
+    raw = item.get("bounds")
+    coordinate_space = str(item.get("coordinate_space", "")).casefold()
+    width_px, height_px = frame_size
+    if width_px <= 0 or height_px <= 0:
+        return None
+
+    pixel_bounds = item.get("pixel_bounds")
+    if pixel_bounds is not None:
+        raw = pixel_bounds
+        coordinate_space = "pixels"
+    elif raw is None:
+        # Qwen2.5-VL's documented bbox_2d grounding output uses absolute x/y
+        # coordinates. They are relative to the actual image supplied in this
+        # request, not a generic 0-1000 grid.
+        if item.get("bbox_2d") is not None:
+            raw = item.get("bbox_2d")
+            if not coordinate_space:
+                coordinate_space = "pixels"
+        else:
+            raw = item.get("bbox", item.get("coords", item.get("box")))
+            if raw is not None and not coordinate_space:
+                coordinate_space = "pixels"
+
+    if isinstance(raw, dict):
+        aliases = (
+            ("left", "top", "right", "bottom"),
+            ("x1", "y1", "x2", "y2"),
+        )
+        for names in aliases:
+            if all(name in raw for name in names):
+                raw = [raw[name] for name in names]
+                break
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        values = tuple(float(value) for value in raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(not (value == value and abs(value) != float("inf")) for value in values):
+        return None
+
+    left, top, right, bottom = values
+    if coordinate_space in {"pixel", "pixels", "image_pixels", "pixel_coordinates"}:
+        if left < 0 or top < 0 or right > width_px or bottom > height_px:
+            return None
+        left, right = left / width_px, right / width_px
+        top, bottom = top / height_px, bottom / height_px
+    elif coordinate_space in {"1000", "0-1000", "qwen_1000", "normalized_1000"}:
+        left, right = left / 1000.0, right / 1000.0
+        top, bottom = top / 1000.0, bottom / 1000.0
+    elif all(0.0 <= value <= 1.0 for value in values):
+        # A plain bounds array in [0,1] is the app's normalized format.
+        pass
+    else:
+        # For non-Qwen generic bounds, infer pixels only when the rectangle fits
+        # the supplied image. Use a 0-1000 grid only when explicitly marked.
+        return None
+
+    bounds = (left, top, right, bottom)
+    if (any(value < 0.0 or value > 1.0 for value in bounds)
+            or right <= left or bottom <= top):
+        return None
+    return bounds
+
+
+def _decode_region_response(text: str) -> dict[str, Any]:
+    """Accept the documented Qwen JSON array as well as object-wrapped output."""
+    try:
+        payload = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        candidate = text.strip() if isinstance(text, str) else ""
+        array_start, array_end = candidate.find("["), candidate.rfind("]")
+        if array_start >= 0 and array_end > array_start:
+            try:
+                payload = json.loads(candidate[array_start:array_end + 1])
+            except json.JSONDecodeError:
+                payload = _decode_json_object(candidate)
+        else:
+            payload = _decode_json_object(candidate)
+
+    if isinstance(payload, list):
+        return {"regions": payload}
+    if not isinstance(payload, dict):
+        raise OllamaError("The local vision model returned an unexpected region response.")
+    # Qwen frequently emits one object or a list of box objects directly.
+    if "regions" not in payload and any(
+        name in payload for name in ("bbox_2d", "pixel_bounds", "bounds")
+    ):
+        return {"regions": [payload]}
+    return payload
 
 
 def _parse_region_proposals(
     payload: dict[str, Any],
     stages: tuple[str, ...],
-) -> tuple[OllamaRegionProposal, ...]:
-    """Validate model geometry; ignore unknown keys, stages, and malformed boxes."""
+    frame_sizes: tuple[tuple[int, int], ...],
+    original_indices: tuple[int, ...],
+) -> tuple[tuple[OllamaRegionProposal, ...], str, int]:
+    """Parse flexible model output and report every rejected-box category."""
     raw_regions = payload.get("regions")
+    if isinstance(raw_regions, dict):
+        expanded = []
+        for key, value in raw_regions.items():
+            if isinstance(value, dict):
+                expanded.append({"key": key, **value})
+            else:
+                expanded.append({"key": key, "bounds": value})
+        raw_regions = expanded
     if not isinstance(raw_regions, list):
-        return ()
+        raw_regions = []
+
     by_identity: dict[tuple[int, str], OllamaRegionProposal] = {}
-    for item in raw_regions[:40]:
+    rejected: dict[str, int] = {}
+    def reject(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    for item in raw_regions[:60]:
         if not isinstance(item, dict):
+            reject("not an object")
             continue
-        index = item.get("frame_index")
-        if type(index) is not int or not 0 <= index < len(stages):
+        key = _canonical_region_key(item.get("key", item.get("target", item.get("label"))))
+        if key is None:
+            reject("unknown target")
             continue
-        key = item.get("key")
-        if (not isinstance(key, str) or key not in _REGION_STAGE
-                or stages[index] != _REGION_STAGE[key]):
+
+        raw_index = item.get("frame_index", item.get("image_index"))
+        if raw_index is None:
+            # Stage-specific prompts make an omitted index unambiguous enough:
+            # the same static UI region is attached to each image in this stage.
+            local_indices = tuple(range(len(stages)))
+        elif type(raw_index) is int and 0 <= raw_index < len(stages):
+            local_indices = (raw_index,)
+        else:
+            reject("invalid image index")
             continue
-        raw_bounds = item.get("bounds", item.get("coords"))
-        if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 4:
-            continue
+
+        confidence_value = item.get("confidence", item.get("score", 0.68))
+        if isinstance(confidence_value, str):
+            confidence_value = {
+                "high": 0.85, "medium": 0.68, "low": 0.42
+            }.get(confidence_value.casefold())
         try:
-            bounds = tuple(float(value) for value in raw_bounds)
-            confidence = float(item.get("confidence"))
+            confidence = float(confidence_value)
         except (TypeError, ValueError, OverflowError):
+            reject("invalid confidence")
             continue
-        if any(not (value == value and abs(value) != float("inf")) for value in bounds):
+        if not (confidence == confidence and 0.40 <= confidence <= 1.0):
+            reject("low or invalid confidence")
             continue
-        if any(value < 0.0 or value > 1.0 for value in bounds):
-            continue
-        if not (confidence == confidence and 0.0 <= confidence <= 1.0):
-            continue
-        if confidence < .55 or not _valid_region_bounds(key, bounds):
-            continue
-        evidence = _clean_model_text(item.get("evidence"), "", 160)
-        if len(evidence) < 6:
-            continue
-        proposal = OllamaRegionProposal(
-            frame_index=index,
-            stage=stages[index],
-            key=key,
-            bounds=bounds,
-            confidence=confidence,
-            evidence=evidence,
-        )
-        identity = (index, key)
-        prior = by_identity.get(identity)
-        if prior is None or proposal.confidence > prior.confidence:
-            by_identity[identity] = proposal
-    return tuple(sorted(
+
+        for local_index in local_indices:
+            if local_index >= len(stages) or local_index >= len(frame_sizes):
+                reject("invalid image index")
+                continue
+            if stages[local_index] != _REGION_STAGE[key]:
+                reject("wrong stage")
+                continue
+            bounds = _normalise_model_bounds(item, frame_sizes[local_index])
+            if bounds is None:
+                reject("unreadable coordinates")
+                continue
+            if not _valid_region_bounds(key, bounds):
+                reject("implausible box shape")
+                continue
+            evidence = _clean_model_text(
+                item.get("evidence"), "visual proposal from local vision model", 160)
+            proposal = OllamaRegionProposal(
+                frame_index=original_indices[local_index],
+                stage=stages[local_index],
+                key=key,
+                bounds=bounds,
+                confidence=confidence,
+                evidence=evidence,
+            )
+            identity = (proposal.frame_index, key)
+            prior = by_identity.get(identity)
+            if prior is None or proposal.confidence > prior.confidence:
+                by_identity[identity] = proposal
+
+    accepted = tuple(sorted(
         by_identity.values(),
         key=lambda proposal: (proposal.frame_index, proposal.key),
     ))
+    detail = ", ".join(f"{name}: {count}" for name, count in sorted(rejected.items()))
+    diagnostics = (
+        f"{len(raw_regions)} raw box object(s); {len(accepted)} accepted"
+        + (f"; rejected — {detail}" if detail else "")
+    )
+    return accepted, diagnostics, len(raw_regions)
 
 
 def inspect_game_screenshots(
@@ -370,22 +536,21 @@ def inspect_game_screenshots(
     *,
     timeout: float = 120.0,
 ) -> OllamaVisionReport:
-    """Inspect multiple stage-labelled frames and return cautious region proposals.
+    """Inspect screenshots in separate stage-specific local vision requests.
 
-    All frames are from the local Roblox client. Boxes are normalized to each
-    frame, checked against a strict per-control shape, and still require review
-    in the calibration editor. This function cannot create click points.
+    Separating FISHING, FISHERMAN, and CRAFT keeps the task small for local
+    vision models. Coordinates may be normalized, Qwen 0-1000, or marked pixels.
+    Only reviewed search boxes are proposed; no arbitrary click points/actions.
     """
     if not isinstance(model, str) or not model.strip() or len(model) > 160:
         raise OllamaError("No valid local vision model was selected.")
-    if not isinstance(samples, (list, tuple)) or not 1 <= len(samples) <= 8:
-        raise OllamaError("The local screen check needs between one and eight captured frames.")
+    if not isinstance(samples, (list, tuple)) or not 1 <= len(samples) <= 12:
+        raise OllamaError("The local screen check needs between one and twelve captured frames.")
 
     try:
         import cv2
-        images: list[str] = []
-        stages: list[str] = []
-        for sample in samples:
+        prepared: list[dict[str, Any]] = []
+        for original_index, sample in enumerate(samples):
             if not isinstance(sample, (list, tuple)) or len(sample) != 2:
                 raise OllamaError("A captured calibration sample is malformed.")
             stage, frame_bgr = sample
@@ -398,7 +563,8 @@ def inspect_game_screenshots(
             height, width = frame.shape[:2]
             if width < 200 or height < 160:
                 raise OllamaError("One of the captured game frames is too small.")
-            # Keep visual UI legible while limiting RAM/context use on 4 GB GPUs.
+            # Keep UI detail readable while staying within the user's 4 GB GPU
+            # budget. Preserve exact dimensions for pixel-box normalization.
             longest = max(width, height)
             if longest > 768:
                 scale = 768.0 / longest
@@ -408,113 +574,174 @@ def inspect_game_screenshots(
                      max(1, int(round(height * scale)))),
                     interpolation=cv2.INTER_AREA,
                 )
+            visible_height, visible_width = frame.shape[:2]
             ok, encoded = cv2.imencode(
                 ".jpg", frame,
-                [int(cv2.IMWRITE_JPEG_QUALITY), 78],
+                [int(cv2.IMWRITE_JPEG_QUALITY), 86],
             )
             if not ok:
                 raise OllamaError("Could not encode a captured screenshot for local analysis.")
-            images.append(base64.b64encode(encoded.tobytes()).decode("ascii"))
-            stages.append(stage.strip().upper())
+            prepared.append({
+                "stage": stage.strip().upper(),
+                "image": base64.b64encode(encoded.tobytes()).decode("ascii"),
+                "size": (visible_width, visible_height),
+                "original_index": original_index,
+            })
     except OllamaError:
         raise
     except Exception as exc:
         raise OllamaError("Could not prepare the screenshots for local analysis.") from exc
 
-    stage_guide = "; ".join(
-        f"image {index} = {stage}" for index, stage in enumerate(stages))
-    prompt = (
-        "You are a precise, read-only visual calibration assistant for the Blox Fruits "
-        "fishing macro. Inspect every supplied Roblox screenshot. " + stage_guide + ". "
-        "The images are in the exact order described. Return one JSON object with "
-        "screen_states, visible_controls, regions, summary, and next_instruction. "
-        "For every image, screen_states may contain {frame_index, state}, where state "
-        "is one of normal_gameplay, reel_minigame, bite_marker, charge_meter, catch_popup, "
-        "learn_popup, npc_menu, craft_window, unknown. visible_controls may contain only "
-        "reel bar, bite marker, cast meter, Fisherman menu, Craft button. "
-        "For each clearly visible calibration target, add one regions item with "
-        "{frame_index, key, bounds, confidence, evidence}. key must be one of "
-        "reel_bar, bite_marker, cast_meter, fisherman_menu, craft_button. bounds must be "
-        "four normalized numbers [left, top, right, bottom], each from 0 to 1, measured "
-        "against that image's full Roblox client area, with right greater than left and "
-        "bottom greater than top. Do not return pixel coordinates. "
-        "reel_bar: box the complete horizontal reel rail and the thin progress strip "
-        "immediately beneath it; do not box health, energy, mastery, or player HUD bars. "
-        "bite_marker: box only the pink exclamation marker above the avatar, not the "
-        "avatar or player list. cast_meter: box the narrow vertical green cast-charge "
-        "meter beside the character, not the health bars. fisherman_menu: box the "
-        "visible stack of Fisherman action choice rows, excluding the yellow name banner "
-        "and unrelated HUD. craft_button: box the yellow Craft button itself, not the "
-        "whole Craft panel. Do not guess controls which are absent or obscured. "
-        "Only propose regions for the stage assigned to that image: the three fishing "
-        "keys in FISHING, fisherman_menu in FISHERMAN, craft_button in CRAFT. "
-        "confidence is a number from 0 to 1. evidence must name the visual feature "
-        "you used. If no target is clearly visible in an image, return no region for it. "
-        "Never propose click points, key presses, or game actions. Return JSON only."
-    )
-    body = {
-        "model": model,
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-            "images": images,
-        }],
-        "stream": False,
-        "format": "json",
-        "keep_alive": 0,
-        "options": {"temperature": 0.0, "num_predict": 850, "num_ctx": 4096},
-    }
-    request = urllib.request.Request(
-        DEFAULT_OLLAMA_URL + "/api/chat",
-        data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
-        headers={**_REQUEST_HEADERS, "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=max(1.0, float(timeout))) as response:
-            raw = json.loads(response.read(2_000_000).decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read(500).decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        if "model" in detail.casefold() and "not found" in detail.casefold():
-            raise OllamaError(
-                f"Ollama does not have the model {model}. No download was started."
-            ) from exc
-        raise OllamaError(f"Ollama vision request failed with HTTP {exc.code}.") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise OllamaError("The local vision model did not answer the screenshot request.") from exc
-    if not isinstance(raw, dict):
-        raise OllamaError("Ollama returned an unexpected chat response.")
-    message = raw.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    parsed = _decode_json_object(content)
+    groups = []
+    for stage in ("FISHING", "FISHERMAN", "CRAFT"):
+        group = [item for item in prepared if item["stage"] == stage]
+        if group:
+            groups.append((stage, group))
+    if not groups:
+        raise OllamaError("No usable stage-labelled screenshots were captured.")
 
-    raw_states = parsed.get("screen_states")
-    if not isinstance(raw_states, list):
-        single_state = parsed.get("screen_state")
-        raw_states = [
-            {"frame_index": index, "state": single_state}
-            for index in range(len(stages))
-        ]
-    frame_states = []
-    for item in raw_states[:len(stages) * 2]:
-        if not isinstance(item, dict):
+    stage_targets = {
+        "FISHING": (
+            "Find these targets only when clearly visible: "
+            "reel_bar = the complete horizontal reel rail and thin progress strip "
+            "directly beneath it, not health/energy/mastery HUD; "
+            "bite_marker = the pink exclamation marker above the avatar, not the avatar "
+            "or player list; cast_meter = the narrow vertical green cast-charge meter, "
+            "not a health bar."
+        ),
+        "FISHERMAN": (
+            "Find fisherman_menu = the visible stack of Fisherman action-choice rows. "
+            "Box the rows together, excluding the yellow name banner and unrelated HUD."
+        ),
+        "CRAFT": (
+            "Find craft_button = the yellow Craft action button itself, not the whole "
+            "Craft panel, title banner, or other yellow HUD."
+        ),
+    }
+
+    all_regions: dict[tuple[int, str], OllamaRegionProposal] = {}
+    all_states: list[tuple[int, str]] = []
+    all_controls: set[str] = set()
+    summaries: list[str] = []
+    instructions: list[str] = []
+    diagnostics: list[str] = []
+    failures: list[str] = []
+    total_raw = 0
+
+    for group_number, (stage, group) in enumerate(groups):
+        image_guide = "; ".join(
+            f"image {local_index} is {item['size'][0]}x{item['size'][1]} pixels, "
+            f"a {stage} screenshot"
+            for local_index, item in enumerate(group)
+        )
+        prompt = (
+            "You are locating visible interface regions in Blox Fruits Roblox screenshots "
+            "for a read-only calibration tool. All images in this request show the same "
+            f"stage: {stage}. {image_guide}. {stage_targets[stage]} "
+            "For every image, independently inspect it; the target may appear in only "
+            "some images. Return one JSON object with a regions array, optional "
+            "screen_states, optional visible_controls, summary, and next_instruction. "
+            "Each region object should contain frame_index (zero-based image number), "
+            "key (one exact key from the stage target names), and bbox_2d. "
+            "IMPORTANT: for Qwen2.5-VL, bbox_2d MUST be absolute pixel coordinates "
+            "[x1, y1, x2, y2] relative to the displayed image dimensions stated above. "
+            "For example, if the image is 768x432, x values must be 0..768 and y "
+            "values 0..432. Do NOT use a 0..1000 grid for bbox_2d. Alternatively, "
+            "you may use bounds=[left,top,right,bottom] normalized to 0..1. "
+            "Only use a 0..1000 grid when bounds also explicitly sets "
+            "coordinate_space='qwen_1000'. Coordinates must be left/top then right/bottom. "
+            "Confidence is optional; if provided use 0 to 1. Evidence is optional. "
+            "Do not invent a target when it is absent or obscured. Never include the "
+            "whole screen as a box. Never output click coordinates, key presses, or "
+            "game actions. Return JSON only."
+        )
+        body = {
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": prompt,
+                "images": [item["image"] for item in group],
+            }],
+            "stream": False,
+            "format": "json",
+            # Keep the 3B vision model resident across the three short stage
+            # requests, then release it after the final request.
+            "keep_alive": "5m" if group_number < len(groups) - 1 else 0,
+            "options": {"temperature": 0.0, "num_predict": 500, "num_ctx": 4096},
+        }
+        request = urllib.request.Request(
+            DEFAULT_OLLAMA_URL + "/api/chat",
+            data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+            headers={**_REQUEST_HEADERS, "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=max(1.0, float(timeout))
+            ) as response:
+                raw = json.loads(response.read(2_000_000).decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise OllamaError("Ollama returned an unexpected chat response.")
+            message = raw.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            parsed = _decode_region_response(content)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read(500).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if "model" in detail.casefold() and "not found" in detail.casefold():
+                failures.append(f"{stage}: Ollama does not have model {model}.")
+            else:
+                failures.append(f"{stage}: Ollama vision request failed with HTTP {exc.code}.")
             continue
-        index = item.get("frame_index")
-        state = item.get("state")
-        if (type(index) is int and 0 <= index < len(stages)
-                and isinstance(state, str) and state in _SCREEN_STATES):
-            frame_states.append((index, state))
-    state = next((item[1] for item in frame_states
-                  if item[1] != "unknown"), "unknown")
-    visible = parsed.get("visible_controls")
-    if not isinstance(visible, list):
-        visible = []
-    controls = [name for name in _VISIBLE_CONTROLS if name in visible]
-    regions = _parse_region_proposals(parsed, tuple(stages))
+        except (OllamaError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            failures.append(f"{stage}: {exc}")
+            continue
+
+        local_stages = tuple(stage for _item in group)
+        local_sizes = tuple(item["size"] for item in group)
+        local_indices = tuple(item["original_index"] for item in group)
+        proposals, parse_detail, raw_count = _parse_region_proposals(
+            parsed, local_stages, local_sizes, local_indices)
+        total_raw += raw_count
+        diagnostics.append(f"{stage}: {parse_detail}")
+        for proposal in proposals:
+            identity = (proposal.frame_index, proposal.key)
+            prior = all_regions.get(identity)
+            if prior is None or proposal.confidence > prior.confidence:
+                all_regions[identity] = proposal
+
+        raw_states = parsed.get("screen_states", [])
+        if isinstance(raw_states, list):
+            for item in raw_states[:len(group) * 2]:
+                if not isinstance(item, dict):
+                    continue
+                local_index = item.get("frame_index", item.get("image_index"))
+                state_value = item.get("state")
+                if (type(local_index) is int and 0 <= local_index < len(group)
+                        and isinstance(state_value, str) and state_value in _SCREEN_STATES):
+                    all_states.append((local_indices[local_index], state_value))
+        visible = parsed.get("visible_controls", [])
+        if isinstance(visible, list):
+            for name in _VISIBLE_CONTROLS:
+                if name in visible:
+                    all_controls.add(name)
+        summary = _clean_model_text(parsed.get("summary"), "", 180)
+        if summary:
+            summaries.append(f"{stage}: {summary}")
+        instruction = _clean_model_text(parsed.get("next_instruction"), "", 260)
+        if instruction:
+            instructions.append(instruction)
+
+    if len(failures) == len(groups):
+        raise OllamaError("Local vision analysis failed. " + " ".join(failures))
+
+    regions = tuple(sorted(
+        all_regions.values(),
+        key=lambda proposal: (proposal.frame_index, proposal.key),
+    ))
     derived_controls = {
         "reel_bar": "reel bar",
         "bite_marker": "bite marker",
@@ -522,29 +749,32 @@ def inspect_game_screenshots(
         "fisherman_menu": "Fisherman menu",
         "craft_button": "Craft button",
     }
-    for key in derived_controls:
+    for key, label in derived_controls.items():
         if any(region.key == key for region in regions):
-            label = derived_controls[key]
-            if label not in controls:
-                controls.append(label)
+            all_controls.add(label)
+    state = next((value for _index, value in all_states if value != "unknown"), "unknown")
+    summary = " ".join(summaries) if summaries else (
+        "The local vision model inspected the stage screenshots."
+    )
+    if failures:
+        diagnostics.extend(failures)
+    diagnostics_text = (
+        f"{len(prepared)} screenshot(s), {len(groups)} stage request(s), "
+        f"{total_raw} raw region object(s), {len(regions)} accepted box(es). "
+        + " ".join(diagnostics)
+    )
     return OllamaVisionReport(
         model=model,
         screen_state=state,
-        visible_controls=tuple(name for name in _VISIBLE_CONTROLS if name in controls),
-        summary=_clean_model_text(
-            parsed.get("summary"),
-            "The local model inspected the captured Roblox screens.",
-            220,
-        ),
-        next_instruction=_clean_model_text(
-            parsed.get("next_instruction"),
-            "Review the proposed regions before saving the calibration.",
-            260,
-        ),
+        visible_controls=tuple(name for name in _VISIBLE_CONTROLS if name in all_controls),
+        summary=summary[:220],
+        next_instruction=(instructions[0] if instructions else
+                          "Keep each target visible during its stage, then review any proposal."),
         regions=regions,
-        frame_states=tuple(frame_states),
+        frame_states=tuple(all_states),
+        diagnostics=diagnostics_text[:900],
+        request_count=len(groups) - len(failures),
     )
-
 
 def inspect_game_screenshot(
     frame_bgr: Any,

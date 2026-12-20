@@ -122,13 +122,14 @@ class GuideTests(unittest.TestCase):
         self.assertIn("qwen3:8b", self.content)
         self.assertIn("No model is downloaded", self.content)
         self.assertIn("Connect Ollama", self.content)
-        self.assertIn("six representative screens", self.content)
-        self.assertIn("normalized bounding boxes", self.content)
+        self.assertIn("up to ten representative screens", self.content)
+        self.assertIn("Qwen2.5-VL absolute pixel coordinates", self.content)
         self.assertIn("OpenCV results take priority", self.content)
         self.assertIn("cannot create click points", self.content)
         self.assertIn("SHA-256 checksum", self.content)
         self.assertIn("Restart for v", self.content)
         self.assertIn("release-1838", self.parser.ids)
+        self.assertIn("release-1839", self.parser.ids)
 
     def test_release_fixes_have_searchable_answers_and_honest_limits(self):
         answers = {faq["id"]: faq for faq in self.parser.faqs}

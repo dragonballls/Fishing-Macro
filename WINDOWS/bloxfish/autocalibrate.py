@@ -165,7 +165,7 @@ def updates_from_ai_regions(
             confidence = float(confidence)
         except (TypeError, ValueError, OverflowError):
             continue
-        if not (confidence == confidence and .55 <= confidence <= 1.0):
+        if not (confidence == confidence and .40 <= confidence <= 1.0):
             continue
         bounds = _normalised_region_bounds(proposal)
         if bounds is None:
@@ -176,11 +176,11 @@ def updates_from_ai_regions(
         # Recheck broad shape constraints here even though Ollama parsing also
         # validates them. This helper is safe for any future proposal source.
         plausible = {
-            "reel_bar": width >= .16 and height >= .012 and ratio >= 2.0,
-            "bite_marker": .002 <= width <= .18 and .006 <= height <= .24,
-            "cast_meter": width <= .12 and height >= .035 and height / max(width, 1e-9) >= 1.5,
-            "fisherman_menu": width >= .08 and height >= .05 and width <= .92 and height <= .85,
-            "craft_button": width >= .08 and height >= .01 and 1.2 <= ratio <= 12.0,
+            "reel_bar": width >= .10 and height >= .006 and ratio >= 1.8,
+            "bite_marker": .0015 <= width <= .25 and .004 <= height <= .30,
+            "cast_meter": width <= .18 and height >= .025 and height / max(width, 1e-9) >= 1.2,
+            "fisherman_menu": width >= .05 and height >= .03 and width <= .98 and height <= .92,
+            "craft_button": width >= .05 and height >= .008 and .9 <= ratio <= 16.0,
         }[key]
         if plausible:
             by_key.setdefault(key, []).append(bounds)
