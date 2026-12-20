@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -217,6 +220,25 @@ class HelperTests(unittest.TestCase):
             self.assertIn("-ExecutionPolicy", command)
             self.assertIn("-File", command)
             self.assertNotEqual(command[0], str(target))
+
+            # Validate the generated PowerShell with the Windows PowerShell AST
+            # parser in the Windows CI runner, not merely with string checks.
+            if sys.platform == "win32":
+                powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+                if powershell:
+                    validator = folder / "validate-script.ps1"
+                    validator.write_text(
+                        "$tokens = $null\n$parseErrors = $null\n"
+                        "[System.Management.Automation.Language.Parser]::ParseFile("
+                        "$args[0], [ref]$tokens, [ref]$parseErrors) | Out-Null\n"
+                        "if ($parseErrors.Count -gt 0) { "
+                        "$parseErrors | ForEach-Object { Write-Error $_.Message }; exit 1 }\n",
+                        encoding="utf-8-sig")
+                    parsed = subprocess.run(
+                        [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-File", str(validator), str(script_path)],
+                        capture_output=True, text=True, timeout=20, check=False)
+                    self.assertEqual(parsed.returncode, 0, parsed.stdout + parsed.stderr)
 
     def test_helper_rejects_checksum_mismatch_before_spawning(self):
         with tempfile.TemporaryDirectory() as temp:
