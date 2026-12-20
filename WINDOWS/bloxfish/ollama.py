@@ -721,9 +721,9 @@ def inspect_game_screenshots(
         prompt = (
             "You are locating visible interface regions in Blox Fruits Roblox screenshots "
             "for a read-only calibration tool. All LIVE images show the same stage: "
-            f"{stage}. The first {reference_count} attached images are reference examples "
-            f"only: {reference_guide or 'none available'}. The remaining images are the "
-            f"live Roblox screenshots: {live_guide}. {stage_targets[stage]} "
+            f"{stage}. The PREVIOUS user message contains {reference_count} reference "
+            f"images only: {reference_guide or 'none available'}. The CURRENT user message "
+            f"contains the live Roblox screenshots: {live_guide}. {stage_targets[stage]} "
             "Reference images teach visual identity only. They may show a different "
             "screen size or an outline; ignore their positions, sizes, and overlays. "
             "NEVER return coordinates for a reference image or copy its box. Inspect only "
@@ -748,8 +748,8 @@ def inspect_game_screenshots(
                 "role": "user",
                 "content": (
                     "Visual calibration references for the next screenshot inspection. "
-                    "Learn only how the named Blox Fruits controls look. These are not the "
-                    "current game screen; do not measure or report coordinates from them. "
+                    "These are appearance-only examples. Learn only how the named Blox Fruits "
+                    "controls look; do not measure or report coordinates from them. "
                     + reference_guide
                 ),
                 "images": [item["image"] for item in references],
