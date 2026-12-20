@@ -1906,7 +1906,9 @@ class Calibrator(ctk.CTkToplevel):
         self._ollama_ai_done = False
         self._ollama_ai_report = None
         self._ollama_ai_error = None
-        frame_copies = [(stage, frame.copy()) for stage, frame in samples]
+        # Captured frames are immutable after the worker finishes; reuse them
+        # instead of duplicating every full-resolution image in RAM.
+        frame_copies = [(stage, frame) for stage, frame in samples]
         try:
             stages = ", ".join(f"{stage} #{index + 1}"
                                for index, (stage, _frame) in enumerate(frame_copies))
@@ -1985,9 +1987,6 @@ class Calibrator(ctk.CTkToplevel):
         }
         cv_keys = tuple(key for path, key in cv_key_map.items()
                         if path in cv_updates)
-        all_keys = set(cv_keys) | set(ai_keys)
-        priority = ("bar_search", "bite", "meter", "menu", "craft_btn",
-                    "zone_track", "craft_button")
         selected_key = first_reviewable_region_key({
             **cv_updates,
             **ai_updates,
