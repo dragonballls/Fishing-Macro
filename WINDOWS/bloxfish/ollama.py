@@ -338,17 +338,30 @@ def _canonical_region_key(value: Any) -> str | None:
 
 def _normalise_model_bounds(item: dict[str, Any],
                             frame_size: tuple[int, int]) -> tuple[float, float, float, float] | None:
-    """Accept normalized, Qwen 0-1000, and explicitly marked pixel boxes."""
+    """Normalize Qwen's absolute bbox_2d pixels and explicit alternate formats."""
     raw = item.get("bounds")
     coordinate_space = str(item.get("coordinate_space", "")).casefold()
-    if raw is None:
-        raw = item.get("bbox_2d", item.get("bbox", item.get("coords", item.get("box"))))
-        if raw is not None and not coordinate_space:
-            coordinate_space = "qwen_1000"
+    width_px, height_px = frame_size
+    if width_px <= 0 or height_px <= 0:
+        return None
+
     pixel_bounds = item.get("pixel_bounds")
     if pixel_bounds is not None:
         raw = pixel_bounds
         coordinate_space = "pixels"
+    elif raw is None:
+        # Qwen2.5-VL's documented bbox_2d grounding output uses absolute x/y
+        # coordinates. They are relative to the actual image supplied in this
+        # request, not a generic 0-1000 grid.
+        if item.get("bbox_2d") is not None:
+            raw = item.get("bbox_2d")
+            if not coordinate_space:
+                coordinate_space = "pixels"
+        else:
+            raw = item.get("bbox", item.get("coords", item.get("box")))
+            if raw is not None and not coordinate_space:
+                coordinate_space = "pixels"
+
     if isinstance(raw, dict):
         aliases = (
             ("left", "top", "right", "bottom"),
@@ -368,28 +381,21 @@ def _normalise_model_bounds(item: dict[str, Any],
         return None
 
     left, top, right, bottom = values
-    width_px, height_px = frame_size
     if coordinate_space in {"pixel", "pixels", "image_pixels", "pixel_coordinates"}:
-        left, right = left / max(1, width_px), right / max(1, width_px)
-        top, bottom = top / max(1, height_px), bottom / max(1, height_px)
-    elif coordinate_space in {"1000", "0-1000", "qwen", "qwen_1000", "normalized_1000"}:
-        left, right = left / 1000.0, right / 1000.0
-        top, bottom = top / 1000.0, bottom / 1000.0
-    elif all(0.0 <= value <= 1.0 for value in values):
-        pass
-    elif all(0.0 <= value <= 1000.0 for value in values):
-        # Qwen-VL grounding commonly emits image coordinates on a 0-1000 grid.
-        left, right = left / 1000.0, right / 1000.0
-        top, bottom = top / 1000.0, bottom / 1000.0
-    else:
-        # Large values are unambiguously pixel coordinates for typical Roblox
-        # client captures. Smaller pixel boxes should use pixel_bounds or the
-        # explicit coordinate_space="pixels" field to avoid scale ambiguity.
-        if (left < 0 or top < 0 or right > width_px or bottom > height_px
-                or width_px <= 0 or height_px <= 0):
+        if left < 0 or top < 0 or right > width_px or bottom > height_px:
             return None
         left, right = left / width_px, right / width_px
         top, bottom = top / height_px, bottom / height_px
+    elif coordinate_space in {"1000", "0-1000", "qwen_1000", "normalized_1000"}:
+        left, right = left / 1000.0, right / 1000.0
+        top, bottom = top / 1000.0, bottom / 1000.0
+    elif all(0.0 <= value <= 1.0 for value in values):
+        # A plain bounds array in [0,1] is the app's normalized format.
+        pass
+    else:
+        # For non-Qwen generic bounds, infer pixels only when the rectangle fits
+        # the supplied image. Use a 0-1000 grid only when explicitly marked.
+        return None
 
     bounds = (left, top, right, bottom)
     if (any(value < 0.0 or value > 1.0 for value in bounds)
@@ -597,8 +603,9 @@ def inspect_game_screenshots(
 
     for group_number, (stage, group) in enumerate(groups):
         image_guide = "; ".join(
-            f"image {local_index} is a {stage} screenshot"
-            for local_index in range(len(group))
+            f"image {local_index} is {item['size'][0]}x{item['size'][1]} pixels, "
+            f"a {stage} screenshot"
+            for local_index, item in enumerate(group)
         )
         prompt = (
             "You are locating visible interface regions in Blox Fruits Roblox screenshots "
@@ -608,12 +615,14 @@ def inspect_game_screenshots(
             "some images. Return one JSON object with a regions array, optional "
             "screen_states, optional visible_controls, summary, and next_instruction. "
             "Each region object should contain frame_index (zero-based image number), "
-            "key (one exact key from the stage target names), and bounds. "
-            "Prefer bounds as normalized [left, top, right, bottom] values between 0 and 1, "
-            "measured against that image's full Roblox client area. If using Qwen's native "
-            "0-1000 coordinates, set coordinate_space to 'qwen_1000'. If using pixels, "
-            "use pixel_bounds and the image's displayed pixel dimensions. Coordinates "
-            "must be x1,y1,x2,y2, with right and bottom greater than left and top. "
+            "key (one exact key from the stage target names), and bbox_2d. "
+            "IMPORTANT: for Qwen2.5-VL, bbox_2d MUST be absolute pixel coordinates "
+            "[x1, y1, x2, y2] relative to the displayed image dimensions stated above. "
+            "For example, if the image is 768x432, x values must be 0..768 and y "
+            "values 0..432. Do NOT use a 0..1000 grid for bbox_2d. Alternatively, "
+            "you may use bounds=[left,top,right,bottom] normalized to 0..1. "
+            "Only use a 0..1000 grid when bounds also explicitly sets "
+            "coordinate_space='qwen_1000'. Coordinates must be left/top then right/bottom. "
             "Confidence is optional; if provided use 0 to 1. Evidence is optional. "
             "Do not invent a target when it is absent or obscured. Never include the "
             "whole screen as a box. Never output click coordinates, key presses, or "
