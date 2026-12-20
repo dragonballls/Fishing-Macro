@@ -130,14 +130,15 @@ When you open Calibrate controls, the app checks Ollama automatically at
 is not already running. The **Connect Ollama** button retries the connection.
 Installed models are listed automatically; qwen2.5vl:3b is preferred for
 local screenshot inspection, while qwen3 text models are not used as vision models.
-During guided calibration the app retains seven stage-labelled Roblox screenshots:
-three fishing, two Fisherman, and two Craft. The local vision model can propose
-only five large search regions (reel bar, bite marker, cast meter, Fisherman menu,
-and Craft button). Proposals must have valid normalized bounds, confidence, and
-the correct stage. OpenCV results take priority; AI proposals fill only missing
-regions. The editor selects the first detected region and opens the matching
-screenshot. You must inspect the outline and press Save calibration; no click
-points, game inputs, or hidden actions are generated. Screenshots stay on your PC.
+During guided calibration the app retains six stage-labelled Roblox screenshots:
+two fishing, two Fisherman, and two Craft. Frames are resized before local analysis
+to keep memory use bounded. The local vision model can propose only five large
+search regions (reel bar, bite marker, cast meter, Fisherman menu, and Craft button).
+Proposals must have valid normalized bounds, confidence, plausible shapes, and the
+correct stage. OpenCV results take priority; AI proposals fill only missing regions.
+The editor selects the first detected region and opens the matching screenshot.
+You must inspect the outline and press Save calibration; no click points, game
+inputs, or hidden actions are generated. Screenshots stay on your PC.
 The app never downloads a model or needs an API key. Without a local vision model,
 OpenCV calibration and manual region editing remain available.
 
