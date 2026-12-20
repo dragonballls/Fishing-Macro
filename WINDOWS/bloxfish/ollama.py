@@ -61,7 +61,9 @@ class OllamaStatus:
         if not self.available:
             return (
                 "LOCAL AI · Ollama is not connected at 127.0.0.1:11434. "
-                "Built-in screen calibration still works without it."
+                "Press Connect Ollama to retry; an existing local installation "
+                "is started automatically when found. Built-in screen calibration "
+                "still works without it."
             )
         model_text = ", ".join(self.models) if self.models else "no models found"
         if self.vision_model:
@@ -149,6 +151,11 @@ def _probe(timeout: float = 1.5) -> OllamaStatus:
 
 def _find_ollama_executable() -> str | None:
     """Find an existing Windows install without downloading or installing it."""
+    configured = os.environ.get("OLLAMA_EXECUTABLE", "").strip().strip('"')
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file():
+            return str(candidate.resolve())
     discovered = shutil.which("ollama")
     if discovered and Path(discovered).is_file():
         return discovered
