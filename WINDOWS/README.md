@@ -1,7 +1,7 @@
 # Fishing Macro
 
-**Version 1.8.3.6** adds guided 60-second auto-calibration and automatic local Ollama discovery.
-It also retains the Legacy menu detection fix; existing calibration files remain compatible.
+**Version 1.8.3.7** adds a visible Ollama reconnect action and verified automatic updates for the standalone Windows EXE.
+It retains guided 60-second auto-calibration; existing settings and calibration files remain compatible.
 
 The macro can recover when it detects only part of the reel bar.
 Choose New or Legacy in calibration. Each layout keeps its
@@ -122,6 +122,28 @@ When the observer finishes, review the outlines in the calibration screenshot
 and press **Save calibration** to keep the proposed changes. Nothing is saved
 automatically. Manual dragging, the optional color samples, and the existing
 calibration controls remain available for anything the detector cannot prove.
+
+## Local Ollama connection
+
+When you open Calibrate controls, the app checks Ollama automatically at
+127.0.0.1:11434 and starts an existing local Ollama installation if its service
+is not already running. The **Connect Ollama** button retries the connection.
+Installed models are listed automatically; qwen2.5vl:3b is preferred for the
+local screenshot check, while qwen3 text models are not used as vision models.
+The app never downloads a model, sends screenshots to a cloud service, or needs
+an API key. Without a local vision model, the OpenCV calibration still works.
+
+## Automatic Windows EXE updates
+
+The standalone Windows EXE checks the official versioned GitHub releases when
+it starts. When a newer stable release is available, it downloads the executable
+and its SHA-256 checksum in the background. The update is offered only after
+the checksum matches. Click **Restart for v...** and confirm to close the app,
+replace the executable, and reopen it. The updater waits for the running app to
+exit and keeps the previous executable temporarily so it can restore it if the
+new build fails during startup. Your config.json, fish template, and calibration
+settings are stored separately and are not replaced. Source-code and Linux
+launches continue to use the normal manual project-update process.
 
 ## Calibrate controls
 
