@@ -324,7 +324,8 @@ def _parse_region_proposals(
         if type(index) is not int or not 0 <= index < len(stages):
             continue
         key = item.get("key")
-        if key not in _REGION_STAGE or stages[index] != _REGION_STAGE[key]:
+        if (not isinstance(key, str) or key not in _REGION_STAGE
+                or stages[index] != _REGION_STAGE[key]):
             continue
         raw_bounds = item.get("bounds", item.get("coords"))
         if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 4:
@@ -504,7 +505,8 @@ def inspect_game_screenshots(
             continue
         index = item.get("frame_index")
         state = item.get("state")
-        if type(index) is int and 0 <= index < len(stages) and state in _SCREEN_STATES:
+        if (type(index) is int and 0 <= index < len(stages)
+                and isinstance(state, str) and state in _SCREEN_STATES):
             frame_states.append((index, state))
     state = next((item[1] for item in frame_states
                   if item[1] != "unknown"), "unknown")
