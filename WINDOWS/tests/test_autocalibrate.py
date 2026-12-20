@@ -91,8 +91,9 @@ class AIAutoCalibrationProposalTests(unittest.TestCase):
             set(ai_region_update_keys(updates)),
             {"bar_search", "bite", "meter", "menu", "craft_btn"},
         )
-        self.assertGreaterEqual(
-            updates["detection.bite_right"] - updates["detection.bite_left"], .44)
+        self.assertAlmostEqual(
+            updates["detection.bite_right"] - updates["detection.bite_left"], .44,
+            delta=.001)
         self.assertGreaterEqual(
             updates["detection.meter_right"] - updates["detection.meter_left"], .56)
         self.assertGreaterEqual(
