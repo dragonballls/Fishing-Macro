@@ -434,6 +434,7 @@ try {{
     }}
     exit 1
 }}
+"""
 
 
 def apply_staged_update(
