@@ -1,8 +1,8 @@
 """Verified release checks and rollback-capable self-updating for the Windows EXE.
 
 The updater only accepts versioned releases from this repository. It verifies a
-SHA-256 sidecar before staging the executable and delegates replacement to a
-second copy of the app so the running EXE is never overwritten while in use.
+SHA-256 sidecar before staging the executable and delegates replacement to
+separate Windows PowerShell so the running EXE is never overwritten while in use.
 """
 from __future__ import annotations
 
