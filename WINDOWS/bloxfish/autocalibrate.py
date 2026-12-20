@@ -263,6 +263,43 @@ def ai_region_update_keys(updates: dict[str, Any]) -> tuple[str, ...]:
     return tuple(key for path, key in mapping if path in updates)
 
 
+def merge_ai_region_updates(
+    ai_updates: dict[str, Any],
+    opencv_updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep deterministic OpenCV geometry whenever it proposed that control."""
+    groups = (
+        ("detection.bar_search_left", "detection.bar_search_", ()),
+        ("detection.bite_left", "detection.bite_", ()),
+        ("detection.meter_left", "detection.meter_", ()),
+        ("shop.menu_left", "shop.menu_", ()),
+        ("shop.craft_btn_left", "shop.craft_btn_", ("shop.craft_button",)),
+    )
+    result = dict(ai_updates)
+    for sentinel, prefix, extra_paths in groups:
+        if sentinel not in opencv_updates:
+            continue
+        result = {
+            path: value for path, value in result.items()
+            if not path.startswith(prefix) and path not in extra_paths
+        }
+    return result
+
+
+def first_reviewable_region_key(updates: dict[str, Any]) -> str | None:
+    """Choose the first selected control in the same order used by calibration UI."""
+    mapping = (
+        ("detection.bar_search_left", "bar_search"),
+        ("detection.bite_left", "bite"),
+        ("detection.meter_left", "meter"),
+        ("shop.menu_left", "menu"),
+        ("shop.craft_btn_left", "craft_btn"),
+        ("detection.zone_track_left", "zone_track"),
+        ("shop.craft_button", "craft_button"),
+    )
+    return next((key for path, key in mapping if path in updates), None)
+
+
 class AutoCalibrationSession:
     """Collect stable detections from successive BGR screenshots.
 
