@@ -368,7 +368,13 @@ def _wait_for_parent_exit(pid: int, timeout: float = 60.0) -> bool:
 def _show_update_message(message: str, *, error: bool = False) -> None:
     try:
         import ctypes
-        ctypes.windll.user32.MessageBoxW(
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.MessageBoxW.argtypes = [
+            wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(
             None, message, "Fishing Macro updater", 0x10 if error else 0x40)
     except Exception:
         pass
