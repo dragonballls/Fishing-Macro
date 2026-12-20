@@ -217,6 +217,8 @@ class HelperTests(unittest.TestCase):
             script = script_path.read_text(encoding="utf-8-sig")
             self.assertIn("WaitForExit(60000)", script)
             self.assertIn("$originalProcessId", script)
+            self.assertIn("$parentClosed = $false", script)
+            self.assertIn("if ($parentClosed -and", script)
             self.assertIn("Get-FileHash", script)
             self.assertIn("WaitForExit(12000)", script)
             self.assertIn(".previous", script)
