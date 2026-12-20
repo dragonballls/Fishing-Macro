@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from statistics import median
-from typing import Any
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
@@ -94,6 +94,173 @@ def restore_after_observation(app_window, editor_window, original_title: str) ->
     editor_window.deiconify()
     app_window.lift()
     editor_window.lift()
+
+
+_AI_REGION_STAGES = {
+    "reel_bar": "FISHING",
+    "bite_marker": "FISHING",
+    "cast_meter": "FISHING",
+    "fisherman_menu": "FISHERMAN",
+    "craft_button": "CRAFT",
+}
+
+
+def _normalised_region_bounds(proposal: Any) -> tuple[float, float, float, float] | None:
+    """Extract a finite, normalized rectangle from an untrusted AI proposal."""
+    raw = getattr(proposal, "bounds", None)
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        bounds = tuple(float(value) for value in raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(not (value == value and abs(value) != float("inf")) for value in bounds):
+        return None
+    left, top, right, bottom = bounds
+    if (left < 0 or top < 0 or right > 1 or bottom > 1
+            or right <= left or bottom <= top):
+        return None
+    return bounds
+
+
+def _fit_region(
+    cx: float,
+    cy: float,
+    width: float,
+    height: float,
+    max_width: float,
+    max_height: float,
+) -> tuple[float, float, float, float]:
+    """Build a centred normalized box, clipped safely to the game window."""
+    width = min(max_width, max(0.01, width))
+    height = min(max_height, max(0.01, height))
+    left = min(max(0.0, cx - width / 2), 1.0 - width)
+    top = min(max(0.0, cy - height / 2), 1.0 - height)
+    return (AutoCalibrationSession._clamp(left),
+            AutoCalibrationSession._clamp(top),
+            AutoCalibrationSession._clamp(left + width),
+            AutoCalibrationSession._clamp(top + height))
+
+
+def updates_from_ai_regions(
+    proposals: Iterable[Any],
+    frame_width: int,
+    frame_height: int,
+) -> dict[str, Any]:
+    """Convert validated visual boxes into reviewable calibration proposals.
+
+    The model may propose only the five large search regions. No click points
+    are generated. A human still reviews the selected outline and presses Save.
+    """
+    if frame_width < 200 or frame_height < 160:
+        return {}
+    by_key: dict[str, list[tuple[float, float, float, float]]] = {}
+    for proposal in proposals:
+        key = getattr(proposal, "key", None)
+        stage = getattr(proposal, "stage", None)
+        confidence = getattr(proposal, "confidence", 0.0)
+        if key not in _AI_REGION_STAGES or stage != _AI_REGION_STAGES[key]:
+            continue
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (confidence == confidence and .55 <= confidence <= 1.0):
+            continue
+        bounds = _normalised_region_bounds(proposal)
+        if bounds is None:
+            continue
+        left, top, right, bottom = bounds
+        width, height = right - left, bottom - top
+        ratio = width / max(height, 1e-9)
+        # Recheck broad shape constraints here even though Ollama parsing also
+        # validates them. This helper is safe for any future proposal source.
+        plausible = {
+            "reel_bar": width >= .16 and height >= .012 and ratio >= 2.0,
+            "bite_marker": .002 <= width <= .18 and .006 <= height <= .24,
+            "cast_meter": width <= .12 and height >= .035 and height / max(width, 1e-9) >= 1.5,
+            "fisherman_menu": width >= .08 and height >= .05 and width <= .92 and height <= .85,
+            "craft_button": width >= .08 and height >= .01 and 1.2 <= ratio <= 12.0,
+        }[key]
+        if plausible:
+            by_key.setdefault(key, []).append(bounds)
+
+    updates: dict[str, Any] = {}
+    if "reel_bar" in by_key:
+        rows = by_key["reel_bar"]
+        left, top, right, bottom = (
+            median([row[index] for row in rows]) for index in range(4))
+        box = (max(0.0, left - .02), max(0.0, top - .015),
+               min(1.0, right + .02), min(1.0, bottom + .015))
+        if box[2] - box[0] >= .18:
+            updates.update(AutoCalibrationSession._box_fields(
+                "detection", "bar_search", box))
+
+    if "bite_marker" in by_key:
+        rows = by_key["bite_marker"]
+        x0, y0 = min(row[0] for row in rows), min(row[1] for row in rows)
+        x1, y1 = max(row[2] for row in rows), max(row[3] for row in rows)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        width = min(.82, max(.44, x1 - x0 + .20))
+        height = min(.82, max(.44, y1 - y0 + .20))
+        updates.update(AutoCalibrationSession._box_fields(
+            "detection", "bite",
+            _fit_region(cx, cy, width, height, .82, .82)))
+
+    if "cast_meter" in by_key:
+        rows = by_key["cast_meter"]
+        x0, y0 = min(row[0] for row in rows), min(row[1] for row in rows)
+        x1, y1 = max(row[2] for row in rows), max(row[3] for row in rows)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        width = min(.90, max(.56, x1 - x0 + .24))
+        height = min(.88, max(.50, y1 - y0 + .22))
+        updates.update(AutoCalibrationSession._box_fields(
+            "detection", "meter",
+            _fit_region(cx, cy, width, height, .90, .88)))
+
+    if "fisherman_menu" in by_key:
+        rows = by_key["fisherman_menu"]
+        left, top, right, bottom = (
+            median([row[index] for row in rows]) for index in range(4))
+        width = min(.90, max(.30, right - left + .22))
+        height = min(.80, max(.18, bottom - top + .18))
+        updates.update(AutoCalibrationSession._box_fields(
+            "shop", "menu",
+            _fit_region((left + right) / 2, (top + bottom) / 2,
+                        width, height, .90, .80)))
+
+    if "craft_button" in by_key:
+        rows = by_key["craft_button"]
+        left, top, right, bottom = (
+            median([row[index] for row in rows]) for index in range(4))
+        button_width, button_height = right - left, bottom - top
+        margin_x = max(.004, button_width * .22)
+        margin_y = max(.006, button_height * .45)
+        craft_box = (
+            max(0.0, left - margin_x),
+            max(0.0, top - margin_y),
+            min(1.0, right + margin_x),
+            min(1.0, bottom + margin_y),
+        )
+        updates.update(AutoCalibrationSession._box_fields(
+            "shop", "craft_btn", craft_box))
+        updates["shop.craft_button"] = (
+            AutoCalibrationSession._clamp((left + right) / 2),
+            AutoCalibrationSession._clamp((top + bottom) / 2),
+        )
+    return updates
+
+
+def ai_region_update_keys(updates: dict[str, Any]) -> tuple[str, ...]:
+    """Return UI control keys in the order used when selecting an AI proposal."""
+    mapping = (
+        ("detection.bar_search_left", "bar_search"),
+        ("detection.bite_left", "bite"),
+        ("detection.meter_left", "meter"),
+        ("shop.menu_left", "menu"),
+        ("shop.craft_btn_left", "craft_btn"),
+    )
+    return tuple(key for path, key in mapping if path in updates)
 
 
 class AutoCalibrationSession:
