@@ -24,6 +24,32 @@ from .vision import (
 )
 
 
+AUTO_CALIBRATION_SECONDS = 60.0
+AUTO_CALIBRATION_STAGES = (
+    (0.0, 30.0, "FISHING",
+     "Fish normally: cast, wait for the pink bite marker, and complete the reel minigame. "
+     "Repeat so the detectors can see the cast meter, bite marker, and reel bar."),
+    (30.0, 45.0, "FISHERMAN",
+     "Open the Fisherman dialogue and leave its choice rows visible. This stage is optional "
+     "if you only want fishing controls calibrated."),
+    (45.0, 60.0, "CRAFT",
+     "Open the Craft screen and leave the yellow Craft button visible. This stage is optional "
+     "if you do not use crafting."),
+)
+
+
+def auto_calibration_stage(elapsed: float) -> tuple[str, str]:
+    """Return the plain-language instruction for the current guided capture stage."""
+    try:
+        elapsed = max(0.0, float(elapsed))
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    for start, end, name, instruction in AUTO_CALIBRATION_STAGES:
+        if start <= elapsed < end:
+            return name, instruction
+    return "WRAPPING UP", "Capture complete. The calibration workspace is being restored."
+
+
 @dataclass(frozen=True)
 class AutoCalibrationReport:
     """Proposed config updates and the observations that support them."""
@@ -89,6 +115,7 @@ class AutoCalibrationSession:
         self.cfg = cfg
         self.layout = layout or cfg.ui_layout
         self.frames = 0
+        self._frame_size: tuple[int, int] | None = None
         self._bars: list[tuple[float, float, float, float, float]] = []
         self._bites: list[tuple[float, float, float, float]] = []
         self._meters: list[tuple[int, int, int, int]] = []
@@ -129,6 +156,17 @@ class AutoCalibrationSession:
         h, w = frame_bgr.shape[:2]
         if w < 200 or h < 160:
             return
+        # Coordinates from different client sizes must never be combined. A
+        # resize or DPI-mode transition starts a fresh evidence window so the
+        # final normalized boxes are based on one consistent resolution.
+        frame_size = (w, h)
+        if self._frame_size is not None and self._frame_size != frame_size:
+            self._bars.clear()
+            self._bites.clear()
+            self._meters.clear()
+            self._menus.clear()
+            self._craft.clear()
+        self._frame_size = frame_size
         self.frames += 1
         self.frame_width = w
         self.frame_height = h

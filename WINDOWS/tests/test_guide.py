@@ -111,6 +111,18 @@ class GuideTests(unittest.TestCase):
         self.assertIn("<noscript>", self.content)
         self.assertNotIn("\u2014", self.content)
 
+    def test_guided_auto_calibration_and_local_ollama_instructions_are_present(self):
+        self.assertIn("Auto-calibrate (60s)", self.content)
+        self.assertIn("0–30 seconds", self.content)
+        self.assertIn("30–45 seconds", self.content)
+        self.assertIn("45–60 seconds", self.content)
+        self.assertIn("127.0.0.1:11434", self.content)
+        self.assertIn("qwen2.5vl:3b", self.content)
+        self.assertIn("qwen3:4b", self.content)
+        self.assertIn("qwen3:8b", self.content)
+        self.assertIn("No model is downloaded", self.content)
+        self.assertIn("OpenCV's repeated detections produce all coordinates", self.content)
+
     def test_release_fixes_have_searchable_answers_and_honest_limits(self):
         answers = {faq["id"]: faq for faq in self.parser.faqs}
         self.assertEqual(answers["faq-reel-width"]["data-category"], "reel")

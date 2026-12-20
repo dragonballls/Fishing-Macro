@@ -90,10 +90,13 @@ except ImportError:                                # noqa: BLE001
 
 from bloxfish.config import Config, COOLDOWNS, FISHERMAN_LAYOUTS, VERSION  # noqa: E402
 from bloxfish.autocalibrate import (  # noqa: E402
+    AUTO_CALIBRATION_SECONDS,
     AutoCalibrationSession,
+    auto_calibration_stage,
     minimize_for_observation,
     restore_after_observation,
 )
+from bloxfish.ollama import connect_local_ollama, inspect_game_screenshot  # noqa: E402
 from bloxfish.engine import FishingEngine          # noqa: E402
 from bloxfish import vision                        # noqa: E402
 from bloxfish.routes import buying_enabled, npc_route_enabled  # noqa: E402
@@ -1080,6 +1083,14 @@ class Calibrator(ctk.CTkToplevel):
         self._auto_started_at = 0.0
         self._auto_original_title: str | None = None
         self._auto_minimized = False
+        self._ollama_thread: threading.Thread | None = None
+        self._ollama_done = False
+        self._ollama_result = None
+        self._ollama_error: str | None = None
+        self._ollama_ai_thread: threading.Thread | None = None
+        self._ollama_ai_done = False
+        self._ollama_ai_report = None
+        self._ollama_ai_error: str | None = None
         self._compact_calibration: bool | None = None
         # A practical first-run path. Optional regions and color capture stay
         # available but never block saving a working calibration.
@@ -1227,6 +1238,19 @@ class Calibrator(ctk.CTkToplevel):
                                  text_color=MUTED, anchor="w", justify="left", wraplength=600,
                                  font=ctk.CTkFont(size=12, weight="bold"))
         self.hint.pack(anchor="w", pady=(1, 0))
+        self.auto_help = ctk.CTkLabel(
+            context,
+            text=("AUTO GUIDE · 0–30s: fish normally (cast, bite, reel). "
+                  "30–45s: open Fisherman. 45–60s: open Craft if needed. "
+                  "The macro never clicks or types; review results and press Save."),
+            text_color=MUTED, anchor="w", justify="left", wraplength=720,
+            font=ctk.CTkFont(size=10))
+        self.auto_help.pack(anchor="w", pady=(5, 0))
+        self.ollama_status = ctk.CTkLabel(
+            context, text="LOCAL AI · Checking Ollama and installed models...",
+            text_color="#9bb4cb", anchor="w", justify="left", wraplength=720,
+            font=ctk.CTkFont(size=10))
+        self.ollama_status.pack(anchor="w", pady=(3, 2))
         context.bind("<Configure>", lambda e: self.hint.configure(
             wraplength=max(200, context._reverse_widget_scaling(e.width))))
         actions = ctk.CTkFrame(bar, fg_color="transparent")
@@ -1238,7 +1262,7 @@ class Calibrator(ctk.CTkToplevel):
         self.warn = ctk.CTkLabel(right, text="", text_color=DANGER,
                                  anchor="w", justify="left", wraplength=880,
                                  font=ctk.CTkFont(size=12, weight="bold"))
-        ctk.CTkButton(actions, text="Auto-calibrate (45s)", width=150, height=34,
+        ctk.CTkButton(actions, text="Auto-calibrate (60s)", width=150, height=34,
                       fg_color="#164b66", hover_color="#1d668a", text_color=TEXT,
                       border_width=1, border_color="#3c7796",
                       font=ctk.CTkFont(size=12, weight="bold"),
@@ -1395,6 +1419,7 @@ class Calibrator(ctk.CTkToplevel):
         self._update_progress()
         self.after(40, self._resize_calibration_layout)
         self.after(250, self.shoot)
+        self.after(650, self._start_ollama_discovery)
 
     def _on_ztrack_toggle(self) -> None:
         """Opt in/out of reading the bar from the Zone track box."""
@@ -1787,14 +1812,123 @@ class Calibrator(ctk.CTkToplevel):
         except (OSError, ValueError) as exc:
             self._set_interaction(f"Reference image could not be opened: {exc}", WARNING)
 
+    # -- optional local model connection ---------------------------------
+    def _start_ollama_discovery(self) -> None:
+        """Connect to an existing local Ollama service without blocking Tk."""
+        if self._ollama_thread is not None:
+            return
+
+        def discover() -> None:
+            try:
+                self._ollama_result = connect_local_ollama()
+            except Exception as exc:  # keep the base calibration independent
+                self._ollama_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                self._ollama_done = True
+
+        try:
+            self._ollama_thread = threading.Thread(
+                target=discover, name="FishingMacroOllamaDiscovery", daemon=True)
+            self._ollama_thread.start()
+            self.after(200, self._poll_ollama_discovery)
+        except Exception as exc:
+            self._ollama_error = f"{type(exc).__name__}: {exc}"
+            self._ollama_done = True
+            self._poll_ollama_discovery()
+
+    def _poll_ollama_discovery(self) -> None:
+        if not self.winfo_exists():
+            return
+        if not self._ollama_done:
+            self.after(250, self._poll_ollama_discovery)
+            return
+        status = self._ollama_result
+        if status is not None:
+            text = status.display_text
+        else:
+            text = (
+                "LOCAL AI · Connection check failed. "
+                "OpenCV auto-calibration remains available."
+            )
+            if self._ollama_error:
+                text += f" ({self._ollama_error})"
+        try:
+            self.ollama_status.configure(text=text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _start_local_ai_diagnosis(self, frame) -> None:
+        """Ask Qwen VL for an advisory screen label after capture has restored the UI."""
+        status = self._ollama_result
+        if status is None or not status.available or not status.vision_model or frame is None:
+            return
+        if self._ollama_ai_thread is not None and self._ollama_ai_thread.is_alive():
+            return
+        self._ollama_ai_done = False
+        self._ollama_ai_report = None
+        self._ollama_ai_error = None
+        try:
+            self.ollama_status.configure(
+                text=(status.display_text +
+                      " · Local vision model is checking the final screenshot; "
+                      "this does not change calibration values."))
+        except Exception:  # noqa: BLE001
+            pass
+        frame_copy = frame.copy()
+
+        def diagnose() -> None:
+            try:
+                self._ollama_ai_report = inspect_game_screenshot(
+                    frame_copy, status.vision_model)
+            except Exception as exc:  # model failures never invalidate CV results
+                self._ollama_ai_error = str(exc)
+            finally:
+                self._ollama_ai_done = True
+
+        try:
+            self._ollama_ai_thread = threading.Thread(
+                target=diagnose, name="FishingMacroLocalVision", daemon=True)
+            self._ollama_ai_thread.start()
+            self.after(250, self._poll_local_ai_diagnosis)
+        except Exception as exc:
+            self._ollama_ai_error = str(exc)
+            self._ollama_ai_done = True
+            self._poll_local_ai_diagnosis()
+
+    def _poll_local_ai_diagnosis(self) -> None:
+        if not self.winfo_exists():
+            return
+        if not self._ollama_ai_done:
+            self.after(350, self._poll_local_ai_diagnosis)
+            return
+        status = self._ollama_result
+        base = status.display_text if status is not None else "LOCAL AI · Ollama status unavailable"
+        report = self._ollama_ai_report
+        if report is not None:
+            controls = ", ".join(report.visible_controls) or "none clearly identified"
+            text = (
+                f"{base}\nSCREEN CHECK ({report.model}) · {report.screen_state} · "
+                f"visible: {controls}. {report.summary} "
+                f"Next: {report.next_instruction} "
+                "Advisory only; OpenCV detections and your review control calibration."
+            )
+        else:
+            text = base + " · Local screen check unavailable: " + (
+                self._ollama_ai_error or "no response"
+            ) + ". Built-in calibration results are unchanged."
+        try:
+            self.ollama_status.configure(text=text)
+        except Exception:  # noqa: BLE001
+            pass
+
     # -- automatic calibration -------------------------------------------
     def auto_calibrate(self) -> None:
-        """Observe the live game for 45 seconds and propose proven regions.
+        """Run a guided, passive 60-second calibration observation.
 
-        The game remains in its current state: this observer does not cast,
-        click, navigate menus, or type. The user should fish normally and open
-        NPC/craft screens manually during the window if those controls are to
-        be learned. The existing manual editor remains the fallback.
+        The first 30 seconds are for the fishing UI, the next 15 for the
+        Fisherman dialogue, and the final 15 for Craft. No game input is sent.
+        OpenCV provides coordinates; the optional local vision model only
+        describes the final screen and cannot change settings.
         """
         if self._auto_worker is not None and self._auto_worker.is_alive():
             self._set_interaction("Auto-calibration is already running.", WARNING)
@@ -1820,11 +1954,11 @@ class Calibrator(ctk.CTkToplevel):
         self._auto_counts = {}
         self._auto_started_at = time.perf_counter()
         cfg_snapshot = deepcopy(self.cfg)
-        duration = 45.0
+        duration = AUTO_CALIBRATION_SECONDS
 
         self._set_interaction(
-            "Observing Roblox for 45 seconds. Keep the game visible; fish normally. "
-            "No mouse or keyboard input will be sent.",
+            "Guided capture started. Follow the 3 stages shown above: fish, Fisherman, "
+            "then Craft if you use it. Keep Roblox visible. No game input will be sent.",
             ACCENT)
         # Keep a taskbar entry: withdrawing both windows looked like the
         # application had closed, even though the observer was still running.
@@ -1840,23 +1974,43 @@ class Calibrator(ctk.CTkToplevel):
             return
 
         def observe() -> None:
-            from bloxfish.capture import Screen, find_game_window, focus_game_window
-
-            screen = Screen()
+            screen = None
             try:
+                # Keep imports and capture initialization inside the worker's
+                # error boundary: even a packaged-import or MSS startup failure
+                # must reach the GUI thread so it can restore both windows.
+                from bloxfish.capture import Screen, find_game_window, focus_game_window
+                screen = Screen()
                 window, found = find_game_window(cfg_snapshot.window_title, screen)
                 if not found:
                     raise RuntimeError(
                         "Roblox client window could not be found after hiding the editor.")
                 # Bring the real client forward; do not interact with the game.
-                focus_game_window(cfg_snapshot.window_title)
+                if not focus_game_window(cfg_snapshot.window_title):
+                    raise RuntimeError(
+                        "Could not bring the Roblox client to the foreground. "
+                        "Click Roblox, make sure it is visible, and run Auto-calibrate again.")
                 time.sleep(.35)
                 window, found = find_game_window(cfg_snapshot.window_title, screen)
                 if not found:
                     raise RuntimeError("Roblox client window was lost before capture.")
                 session = AutoCalibrationSession(cfg_snapshot, cfg_snapshot.ui_layout)
                 deadline = time.perf_counter() + duration
+                last_window_check = time.perf_counter()
                 while time.perf_counter() < deadline and not self._auto_cancel.is_set():
+                    # Reacquire the client rectangle periodically so moving or
+                    # resizing the Roblox window does not make MSS sample stale
+                    # desktop coordinates for the rest of the calibration.
+                    now = time.perf_counter()
+                    if now - last_window_check >= 1.0:
+                        current_window, still_found = find_game_window(
+                            cfg_snapshot.window_title, screen)
+                        if not still_found:
+                            raise RuntimeError(
+                                "Roblox is no longer identifiable. Keep its client visible "
+                                "and unobstructed, then run Auto-calibrate again.")
+                        window = current_window
+                        last_window_check = now
                     frame = screen.grab(window)
                     session.observe(frame)
                     self._auto_counts = session.observed_counts
@@ -1868,12 +2022,32 @@ class Calibrator(ctk.CTkToplevel):
             except Exception as exc:  # report the failure in the GUI thread
                 self._auto_error = str(exc)
             finally:
-                screen.close()
+                try:
+                    if screen is not None:
+                        screen.close()
+                except Exception:
+                    pass
                 self._auto_done = True
 
-        self._auto_worker = threading.Thread(
-            target=observe, name="FishingMacroAutoCalibration", daemon=True)
-        self._auto_worker.start()
+        try:
+            self._auto_worker = threading.Thread(
+                target=observe, name="FishingMacroAutoCalibration", daemon=True)
+            self._auto_worker.start()
+        except Exception as exc:
+            try:
+                if self._auto_minimized:
+                    restore_after_observation(
+                        self.master_app, self, self._auto_original_title or
+                        "Blox Fruits Auto-Fisher")
+            except Exception:
+                pass
+            self._auto_minimized = False
+            self._auto_original_title = None
+            self._set_interaction(
+                f"Could not start the capture worker: {exc}. "
+                "The windows were restored and calibration was not changed.",
+                WARNING)
+            return
         self.after(350, self._poll_auto_calibration)
 
     def _poll_auto_calibration(self) -> None:
@@ -1882,19 +2056,29 @@ class Calibrator(ctk.CTkToplevel):
             return
         if not self._auto_done:
             elapsed = max(0.0, time.perf_counter() - self._auto_started_at)
-            remaining = max(0, int(45 - elapsed))
-            found = [f"{name}: {count}" for name, count in self._auto_counts.items()
-                     if count]
-            detail = " · ".join(found) if found else "waiting for visible game UI"
+            remaining = max(0, int(AUTO_CALIBRATION_SECONDS - elapsed))
+            stage, instruction = auto_calibration_stage(elapsed)
+            counts = self._auto_counts
+            detail = " · ".join((
+                f"reel {counts.get('reel bar', 0)}/3",
+                f"bite {counts.get('bite marker', 0)}/3",
+                f"cast meter {counts.get('cast meter', 0)}/3",
+                f"Fisherman {counts.get('Fisherman menu', 0)}/2",
+                f"Craft {counts.get('Craft button', 0)}/2",
+            ))
             self._set_interaction(
-                f"Watching Roblox · about {remaining}s left · {detail}. "
-                "The app is minimized to the taskbar while it observes.",
+                f"{stage} · {remaining}s left · {instruction} · Evidence: {detail}.",
                 ACCENT)
-            # The taskbar tooltip/title remains useful when the main window is
-            # minimized and the progress editor is intentionally hidden.
+            # The taskbar title gives a short stage cue while the editor is hidden.
             try:
+                stage_hint = {
+                    "FISHING": "cast, bite, reel",
+                    "FISHERMAN": "open Fisherman dialogue",
+                    "CRAFT": "show yellow Craft button",
+                    "WRAPPING UP": "restoring calibration editor",
+                }.get(stage, "follow calibration guide")
                 self.master_app.title(
-                    f"Fishing Macro - Auto-calibrating ({remaining}s left)")
+                    f"Fishing Macro · {stage}: {stage_hint} · {remaining}s")
             except Exception:
                 pass
             self.after(500, self._poll_auto_calibration)
@@ -1923,11 +2107,26 @@ class Calibrator(ctk.CTkToplevel):
             return
 
         report = self._auto_report
+        frame = self._auto_frame
+        self._start_local_ai_diagnosis(frame)
         if report is None or not report.updates:
+            latest = self._auto_counts
+            next_steps = []
+            if latest.get("reel bar", 0) < 3:
+                next_steps.append("Fishing: cast and complete the reel minigame so the bar appears.")
+            if latest.get("bite marker", 0) < 3:
+                next_steps.append("Bite: keep fishing until the pink ! marker appears.")
+            if latest.get("cast meter", 0) < 3:
+                next_steps.append("Cast meter: show the vertical charge meter during a cast.")
+            if latest.get("Fisherman menu", 0) < 2:
+                next_steps.append("Fisherman: open the dialogue and leave its choices visible.")
+            if latest.get("Craft button", 0) < 2:
+                next_steps.append("Craft: open the Craft screen and leave its yellow button visible.")
+            detail = " ".join(next_steps) or (
+                "Try another pass with the target game screen unobstructed.")
             self._set_interaction(
-                "No controls had enough repeated visual evidence. Existing settings were left unchanged. "
-                "Open the reel, bite, Fisherman, or Craft screens and run Auto-calibrate again, "
-                "or use the manual controls.",
+                "No region met the repeat-confirmation threshold, so nothing was changed. "
+                + detail + " Run Auto-calibrate again, or use the manual controls.",
                 WARNING)
             return
 
@@ -1948,7 +2147,6 @@ class Calibrator(ctk.CTkToplevel):
             if path in report.updates:
                 self._reviewed.add(key)
 
-        frame = self._auto_frame
         if frame is not None and self._auto_window is not None:
             self.win = self._auto_window
             self.found = True
@@ -1958,11 +2156,25 @@ class Calibrator(ctk.CTkToplevel):
             self._update_progress()
 
         labels = ", ".join(report.counts) if report.counts else "none"
+        missing = []
+        if "reel bar" not in report.counts:
+            missing.append("Fishing: cast and complete the reel minigame.")
+        if "bite marker" not in report.counts:
+            missing.append("Bite: wait for the pink ! marker.")
+        if "cast meter" not in report.counts:
+            missing.append("Cast meter: show the vertical charge meter.")
+        if "Fisherman menu" not in report.counts:
+            missing.append("Fisherman: leave its dialogue choices open.")
+        if "Craft button" not in report.counts:
+            missing.append("Craft: leave the yellow Craft button visible.")
+        next_steps = (" Next pass: " + " ".join(missing)) if missing else (
+            " All five screen elements met their evidence thresholds.")
         self._set_interaction(
             f"Auto-calibration found: {labels}. {len(report.updates)} values proposed from "
-            f"{report.frames} frames. Review the outlines, then press Save calibration to keep them. "
-            "Unseen controls and your manual-only click points were preserved.",
-            SUCCESS)
+            f"{report.frames} frames. Review the outlines, then press Save calibration to keep them."
+            + next_steps +
+            " Unseen controls and manual-only click points were preserved.",
+            SUCCESS if not missing else WARNING)
         self.redraw()
 
     # -- screenshot -------------------------------------------------------
