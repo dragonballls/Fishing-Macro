@@ -68,9 +68,14 @@ def _official_asset_url(url: object, filename: str, tag_name: str) -> str:
     if not isinstance(url, str):
         raise UpdateError("The release is missing a required download link.")
     parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UpdateError("The release contains an invalid download URL.") from exc
     expected_path = f"/{REPOSITORY}/releases/download/{tag_name}/{filename}"
     if (parsed.scheme != "https" or parsed.hostname != "github.com"
-            or parsed.path != expected_path or parsed.username or parsed.password):
+            or port not in (None, 443) or parsed.path != expected_path
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise UpdateError("The release contains an unexpected download URL.")
     return url
 
@@ -166,9 +171,14 @@ def check_for_update(
 
 def _redirect_is_github(url: str) -> bool:
     parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
     host = (parsed.hostname or "").casefold()
     allowed = host in _ALLOWED_REDIRECT_HOSTS or host.endswith(".githubusercontent.com")
-    return parsed.scheme == "https" and allowed and not parsed.username and not parsed.password
+    return (parsed.scheme == "https" and port in (None, 443) and allowed
+            and not parsed.username and not parsed.password)
 
 
 def _read_url_bytes(url: str, limit: int, timeout: float) -> bytes:
@@ -253,7 +263,9 @@ def download_update(
     timeout: float = 35.0,
 ) -> tuple[Path, str]:
     """Download the official EXE, verify its release checksum, and stage it."""
-    if not isinstance(update, UpdateInfo) or _version_key(update.version) is None:
+    if (not isinstance(update, UpdateInfo)
+            or _version_key(update.version) is None
+            or _version_key(update.tag_name) != _version_key(update.version)):
         raise UpdateError("The selected update information is invalid.")
     _official_asset_url(update.executable_url, "FishingMacro.exe", update.tag_name)
     _official_asset_url(update.checksum_url, "FishingMacro.exe.sha256", update.tag_name)
@@ -348,6 +360,7 @@ $folder = Split-Path -Parent $target
 $backup = $target + '.previous'
 $temp = $target + '.update.tmp'
 $failed = $target + '.failed'
+$backupCreated = $false
 try {{
     $parent = Get-Process -Id $originalProcessId -ErrorAction SilentlyContinue
     if ($null -ne $parent -and -not $parent.WaitForExit(60000)) {{
@@ -365,33 +378,40 @@ try {{
     if ($copied -ne $expected) {{
         throw 'The copied update failed SHA-256 verification.'
     }}
-    if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force }}
+    if (Test-Path -LiteralPath $backup) {{
+        throw 'An earlier update recovery copy already exists; no files were replaced.'
+    }}
     Move-Item -LiteralPath $target -Destination $backup -Force
+    $backupCreated = $true
     try {{
         Move-Item -LiteralPath $temp -Destination $target -Force
     }} catch {{
         Move-Item -LiteralPath $backup -Destination $target -Force
+        $backupCreated = $false
         throw
     }}
     $newProcess = Start-Process -FilePath $target -WorkingDirectory $folder -PassThru
     if ($newProcess.WaitForExit(12000)) {{
         Move-Item -LiteralPath $target -Destination $failed -Force
         Move-Item -LiteralPath $backup -Destination $target -Force
+        $backupCreated = $false
         Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
         throw 'The updated app exited during startup. The previous version was restored.'
     }}
     Remove-Item -LiteralPath $backup -Force
+    $backupCreated = $false
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
 }} catch {{
     $message = $_.Exception.Message
-    if (Test-Path -LiteralPath $backup) {{
+    if ($backupCreated -and (Test-Path -LiteralPath $backup)) {{
         try {{
             if (Test-Path -LiteralPath $target) {{
                 Move-Item -LiteralPath $target -Destination $failed -Force
                 Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
             }}
             Move-Item -LiteralPath $backup -Destination $target -Force
+            $backupCreated = $false
         }} catch {{
             $message += ' The automatic restore also failed; previous executable is at ' + $backup
         }}
