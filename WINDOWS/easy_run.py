@@ -38,6 +38,16 @@ ASSETS = (Path(_asset_override).expanduser().resolve()
           if _asset_override else ROOT / "assets" / "gui")
 
 sys.path.insert(0, str(ROOT))
+
+# The one-file Windows updater re-enters this executable with a private helper
+# argument. Handle it before initializing CustomTkinter or the fishing engine.
+if len(sys.argv) > 1 and sys.argv[1] == "--apply-update":
+    from bloxfish.updater import apply_staged_update
+    if len(sys.argv) != 6:
+        raise SystemExit(2)
+    raise SystemExit(apply_staged_update(
+        sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
+
 from _bootstrap import ensure_requirements          # noqa: E402
 
 # Card key -> image filename in assets/gui/. Add the PNGs yourself.
@@ -97,6 +107,12 @@ from bloxfish.autocalibrate import (  # noqa: E402
     restore_after_observation,
 )
 from bloxfish.ollama import connect_local_ollama, inspect_game_screenshot  # noqa: E402
+from bloxfish.updater import (  # noqa: E402
+    check_for_update,
+    download_update,
+    is_frozen_windows_app,
+    launch_update_helper,
+)
 from bloxfish.engine import FishingEngine          # noqa: E402
 from bloxfish import vision                        # noqa: E402
 from bloxfish.routes import buying_enabled, npc_route_enabled  # noqa: E402
@@ -1281,6 +1297,13 @@ class Calibrator(ctk.CTkToplevel):
                       border_width=1, border_color=BORDER, text_color=TEXT,
                       font=ctk.CTkFont(size=12, weight="bold"),
                       command=self.reset_selected).pack(side="right")
+        self.ollama_connect_button = ctk.CTkButton(
+            actions, text="Connect Ollama", width=132, height=34,
+            fg_color="#174a3a", hover_color="#21644d",
+            border_width=1, border_color="#32765b", text_color=TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._start_ollama_discovery)
+        self.ollama_connect_button.pack(side="right", padx=(7, 0))
 
         canvas_shell = ctk.CTkFrame(right, height=380, fg_color="#050d1a", corner_radius=18,
                                     border_width=1, border_color=BORDER)
@@ -1814,13 +1837,26 @@ class Calibrator(ctk.CTkToplevel):
 
     # -- optional local model connection ---------------------------------
     def _start_ollama_discovery(self) -> None:
-        """Connect to an existing local Ollama service without blocking Tk."""
-        if self._ollama_thread is not None:
+        """Automatically connect, or retry on demand, without blocking Tk."""
+        if self._ollama_thread is not None and self._ollama_thread.is_alive():
             return
+        self._ollama_done = False
+        self._ollama_result = None
+        self._ollama_error = None
+        self._ollama_ai_report = None
+        self._ollama_ai_error = None
+        try:
+            self.ollama_status.configure(
+                text=("LOCAL AI · Connecting to 127.0.0.1:11434; "
+                      "starting an existing Ollama installation when needed..."))
+            self.ollama_connect_button.configure(
+                text="Connecting...", state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
 
         def discover() -> None:
             try:
-                self._ollama_result = connect_local_ollama()
+                self._ollama_result = connect_local_ollama(start_if_missing=True)
             except Exception as exc:  # keep the base calibration independent
                 self._ollama_error = f"{type(exc).__name__}: {exc}"
             finally:
@@ -1854,6 +1890,10 @@ class Calibrator(ctk.CTkToplevel):
                 text += f" ({self._ollama_error})"
         try:
             self.ollama_status.configure(text=text)
+            self.ollama_connect_button.configure(
+                text=("Reconnect Ollama" if status is not None and status.available
+                      else "Connect Ollama"),
+                state="normal")
         except Exception:  # noqa: BLE001
             pass
 
@@ -2909,11 +2949,129 @@ class App(ctk.CTk):
         self._form_cards: list[Card] = []
         self._compact_form: bool | None = None
         self._hotkeys_bound = False
+        self._update_thread: threading.Thread | None = None
+        self._update_checking = False
+        self._update_checked = False
+        self._update_error: str | None = None
+        self._update_info = None
+        self._update_staged: Path | None = None
+        self._update_digest: str | None = None
+        self.update_button = None
         self.bind("<Configure>", self._resize_setup_layout, add=True)
         self._build_form()
+        # Release checks and downloads run off the Tk thread. Installation is
+        # explicit and restarts only after the user approves it.
+        self.after(1400, self._check_for_updates)
         # Eight inexpensive 100 ms steps give the first launch a finished
         # feeling without a permanently running animation or startup delay.
         self.after(0, self._play_startup)
+
+    # -- release updates --------------------------------------------------
+    def _update_button_text(self) -> str:
+        if not is_frozen_windows_app():
+            return "EXE updates only"
+        if self._update_checking:
+            return "Checking updates..."
+        if self._update_staged is not None and self._update_info is not None:
+            return f"Restart for v{self._update_info.version}"
+        if self._update_error:
+            return "Retry update check"
+        if self._update_checked:
+            return "Up to date"
+        return "Check updates"
+
+    def _refresh_update_button(self) -> None:
+        button = getattr(self, "update_button", None)
+        if button is None:
+            return
+        try:
+            if button.winfo_exists():
+                button.configure(
+                    text=self._update_button_text(),
+                    state=("disabled" if self._update_checking
+                           or not is_frozen_windows_app() else "normal"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _check_for_updates(self) -> None:
+        """Check the official versioned releases and stage verified updates."""
+        if not is_frozen_windows_app():
+            self._update_checked = True
+            self._refresh_update_button()
+            return
+        if self._update_thread is not None and self._update_thread.is_alive():
+            return
+
+        self._update_checking = True
+        self._update_error = None
+        self._refresh_update_button()
+
+        def check() -> None:
+            info = None
+            staged = None
+            digest = None
+            error = None
+            try:
+                info = check_for_update(VERSION)
+                if info is not None:
+                    staged, digest = download_update(info)
+            except Exception as exc:  # updates must never prevent app startup
+                error = f"{type(exc).__name__}: {exc}"
+
+            def finish() -> None:
+                if not self.winfo_exists():
+                    return
+                self._update_checking = False
+                self._update_checked = True
+                self._update_info = info
+                self._update_staged = staged
+                self._update_digest = digest
+                self._update_error = error
+                self._refresh_update_button()
+
+            try:
+                self.after(0, finish)
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            self._update_thread = threading.Thread(
+                target=check, name="FishingMacroUpdateCheck", daemon=True)
+            self._update_thread.start()
+        except Exception as exc:
+            self._update_checking = False
+            self._update_error = f"{type(exc).__name__}: {exc}"
+            self._refresh_update_button()
+
+    def _on_update_button(self) -> None:
+        if not is_frozen_windows_app():
+            messagebox.showinfo(
+                "Automatic updates",
+                "Automatic installation is available in the standalone Windows EXE.")
+            return
+        if self._update_checking:
+            return
+        if self._update_staged is None or self._update_info is None:
+            self._check_for_updates()
+            return
+        approved = messagebox.askyesno(
+            "Install Fishing Macro update",
+            f"Version {self._update_info.version} is downloaded and its SHA-256 "
+            "checksum has been verified.\n\n"
+            "Fishing Macro will close, replace its executable, and reopen. "
+            "Any active fishing session will stop. Your settings and calibration "
+            "files are kept separately and will not be changed.\n\n"
+            "Restart and install now?")
+        if not approved:
+            return
+        try:
+            launch_update_helper(self._update_staged, self._update_digest or "")
+        except Exception as exc:
+            messagebox.showerror(
+                "Update could not start",
+                f"The current version was not replaced.\n\n{exc}")
+            return
+        self._close()
 
     # -- page 1: the form -------------------------------------------------
     def _build_form(self) -> None:
@@ -2952,6 +3110,13 @@ class App(ctk.CTk):
                                         text_color="#87efc3", height=32,
                                         font=ctk.CTkFont(size=12, weight="bold"))
         self.setup_state.pack(side="left", padx=(0, 10))
+        self.update_button = ctk.CTkButton(
+            head_actions, text=self._update_button_text(), width=148, height=32,
+            fg_color="#174a3a", hover_color="#21644d",
+            border_width=1, border_color="#32765b", text_color=TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_update_button)
+        self.update_button.pack(side="left", padx=(0, 8))
         ctk.CTkButton(head_actions, text="Calibrate controls", width=154, height=32,
                       fg_color=BG_CARD_RAISED, hover_color="#21385b",
                       border_width=1, border_color=BORDER, text_color=TEXT,
