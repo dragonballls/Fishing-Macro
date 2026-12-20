@@ -342,14 +342,14 @@ def _build_powershell_update_script(
     return f"""$ErrorActionPreference = 'Stop'
 $staged = {staged_ps}
 $target = {target_ps}
-$parentPid = {parent_pid}
+$originalProcessId = {parent_pid}
 $expected = '{expected_sha256.casefold()}'
 $folder = Split-Path -Parent $target
 $backup = $target + '.previous'
 $temp = $target + '.update.tmp'
 $failed = $target + '.failed'
 try {{
-    $parent = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
+    $parent = Get-Process -Id $originalProcessId -ErrorAction SilentlyContinue
     if ($null -ne $parent -and -not $parent.WaitForExit(60000)) {{
         throw 'The previous Fishing Macro process did not close in time.'
     }}
