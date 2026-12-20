@@ -8,6 +8,7 @@ import numpy as np
 
 from bloxfish.autocalibrate import (
     AutoCalibrationSession,
+    auto_calibration_stage,
     minimize_for_observation,
     restore_after_observation,
 )
@@ -43,6 +44,20 @@ class AutoCalibrationWindowLifecycleTests(unittest.TestCase):
         editor.lift.assert_called_once_with()
 
 
+class AutoCalibrationGuidanceTests(unittest.TestCase):
+    def test_guided_stages_cover_fishing_fisherman_and_craft_windows(self):
+        self.assertEqual(auto_calibration_stage(0)[0], "FISHING")
+        self.assertEqual(auto_calibration_stage(29.9)[0], "FISHING")
+        self.assertEqual(auto_calibration_stage(30)[0], "FISHERMAN")
+        self.assertEqual(auto_calibration_stage(44.9)[0], "FISHERMAN")
+        self.assertEqual(auto_calibration_stage(45)[0], "CRAFT")
+        self.assertEqual(auto_calibration_stage(59.9)[0], "CRAFT")
+        self.assertEqual(auto_calibration_stage(60)[0], "WRAPPING UP")
+
+    def test_invalid_elapsed_time_defaults_to_fishing_instructions(self):
+        self.assertEqual(auto_calibration_stage("not-a-time")[0], "FISHING")
+
+
 class AutoCalibrationTests(unittest.TestCase):
     def setUp(self):
         self.cfg = Config()
@@ -56,6 +71,21 @@ class AutoCalibrationTests(unittest.TestCase):
             x0=250, x1=750, y0=350, y1=405, strip=strip, zone_w=160,
             prog=Rect(250, 410, 500, 6),
         )
+
+    def test_resolution_change_discards_old_coordinate_evidence(self):
+        new_frame = np.zeros((900, 1600, 3), dtype=np.uint8)
+        with patch("bloxfish.autocalibrate.find_bar",
+                   return_value=self.fake_geometry()):
+            self.session.observe(self.frame)
+            self.session.observe(self.frame)
+            self.session.observe(new_frame)
+            report = self.session.finish()
+            self.assertNotIn("detection.bar_search_left", report.updates)
+            self.session.observe(new_frame)
+            self.session.observe(new_frame)
+        report = self.session.finish()
+        self.assertIn("detection.bar_search_left", report.updates)
+        self.assertEqual(report.frames, 5)
 
     def test_bar_requires_three_confirmed_frames_and_tight_track_five(self):
         with patch("bloxfish.autocalibrate.find_bar",

@@ -1,7 +1,7 @@
 # Fishing Macro
 
-**Version 1.8.3.5** reduces false Legacy menu detections when the rod name
-and Mastery text are visible. You can keep your existing calibration.
+**Version 1.8.3.6** adds guided 60-second auto-calibration and automatic local Ollama discovery.
+It also retains the Legacy menu detection fix; existing calibration files remain compatible.
 
 The macro can recover when it detects only part of the reel bar.
 Choose New or Legacy in calibration. Each layout keeps its
