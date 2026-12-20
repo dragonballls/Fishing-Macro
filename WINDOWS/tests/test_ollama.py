@@ -206,12 +206,10 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         self.assertEqual(report.request_count, 3)
 
     def test_missing_index_confidence_and_evidence_do_not_silently_drop_good_boxes(self):
-        result = {
-            "regions": [{
-                "key": "reel bar",
-                "bbox_2d": [100, 100, 700, 200],
-            }],
-        }
+        result = [{
+            "label": "reel bar",
+            "bbox_2d": [100, 100, 700, 200],
+        }]
         with patch("urllib.request.urlopen",
                    return_value=self.make_response(json.dumps(result))):
             report = inspect_game_screenshots(
