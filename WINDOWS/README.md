@@ -1,7 +1,7 @@
 # Fishing Macro
 
-**Version 1.8.3.7** adds a visible Ollama reconnect action and verified automatic updates for the standalone Windows EXE.
-It retains guided 60-second auto-calibration; existing settings and calibration files remain compatible.
+**Version 1.8.3.8** adds local AI-assisted region proposals to guided calibration, automatic region selection, and a reliable screenshot fallback.
+It retains the verified Windows EXE updater; existing settings and calibration files remain compatible.
 
 The macro can recover when it detects only part of the reel bar.
 Choose New or Legacy in calibration. Each layout keeps its
@@ -128,10 +128,19 @@ calibration controls remain available for anything the detector cannot prove.
 When you open Calibrate controls, the app checks Ollama automatically at
 127.0.0.1:11434 and starts an existing local Ollama installation if its service
 is not already running. The **Connect Ollama** button retries the connection.
-Installed models are listed automatically; qwen2.5vl:3b is preferred for the
-local screenshot check, while qwen3 text models are not used as vision models.
-The app never downloads a model, sends screenshots to a cloud service, or needs
-an API key. Without a local vision model, the OpenCV calibration still works.
+Installed models are listed automatically; qwen2.5vl:3b is preferred for
+local screenshot inspection, while qwen3 text models are not used as vision models.
+During guided calibration the app retains six stage-labelled Roblox screenshots:
+two fishing, two Fisherman, and two Craft. Frames are resized before local analysis
+to keep memory use bounded. The local vision model can propose only five large
+search regions (reel bar, bite marker, cast meter, Fisherman menu, and Craft button).
+Proposals must have valid normalized bounds, confidence, plausible shapes, and the
+correct stage. OpenCV results take priority; AI proposals fill only missing regions.
+The editor selects the first detected region and opens the matching screenshot.
+You must inspect the outline and press Save calibration; no click points, game
+inputs, or hidden actions are generated. Screenshots stay on your PC.
+The app never downloads a model or needs an API key. Without a local vision model,
+OpenCV calibration and manual region editing remain available.
 
 ## Automatic Windows EXE updates
 

@@ -96,8 +96,12 @@ from bloxfish.autocalibrate import (  # noqa: E402
     auto_calibration_stage,
     minimize_for_observation,
     restore_after_observation,
+    updates_from_ai_regions,
+    ai_region_update_keys,
+    merge_ai_region_updates,
+    first_reviewable_region_key,
 )
-from bloxfish.ollama import connect_local_ollama, inspect_game_screenshot  # noqa: E402
+from bloxfish.ollama import connect_local_ollama, inspect_game_screenshots  # noqa: E402
 from bloxfish.updater import (  # noqa: E402
     check_for_update,
     download_update,
@@ -1086,6 +1090,8 @@ class Calibrator(ctk.CTkToplevel):
         self._auto_report = None
         self._auto_frame = None
         self._auto_window = None
+        self._auto_ai_frames: list[tuple[str, object]] = []
+        self._auto_cv_updates: dict[str, object] = {}
         self._auto_counts: dict[str, int] = {}
         self._auto_started_at = 0.0
         self._auto_original_title: str | None = None
@@ -1248,8 +1254,9 @@ class Calibrator(ctk.CTkToplevel):
         self.auto_help = ctk.CTkLabel(
             context,
             text=("AUTO GUIDE · 0–30s: fish normally (cast, bite, reel). "
-                  "30–45s: open Fisherman. 45–60s: open Craft if needed. "
-                  "The macro never clicks or types; review results and press Save."),
+                  "30–45s: open Fisherman. 45–60s: show Craft if used. "
+                  "Ollama reviews 6 stage-labelled snapshots for missing search boxes. "
+                  "Review the selected outline and press Save; no game input is sent."),
             text_color=MUTED, anchor="w", justify="left", wraplength=720,
             font=ctk.CTkFont(size=10))
         self.auto_help.pack(anchor="w", pady=(5, 0))
@@ -1888,31 +1895,36 @@ class Calibrator(ctk.CTkToplevel):
         except Exception:  # noqa: BLE001
             pass
 
-    def _start_local_ai_diagnosis(self, frame) -> None:
-        """Ask Qwen VL for an advisory screen label after capture has restored the UI."""
+    def _start_local_ai_diagnosis(self, samples) -> bool:
+        """Ask the installed local vision model to locate targets across stage frames."""
         status = self._ollama_result
-        if status is None or not status.available or not status.vision_model or frame is None:
-            return
+        if (status is None or not status.available or not status.vision_model
+                or not samples):
+            return False
         if self._ollama_ai_thread is not None and self._ollama_ai_thread.is_alive():
-            return
+            return False
         self._ollama_ai_done = False
         self._ollama_ai_report = None
         self._ollama_ai_error = None
+        # Captured frames are immutable after the worker finishes; reuse them
+        # instead of duplicating every full-resolution image in RAM.
+        frame_copies = [(stage, frame) for stage, frame in samples]
         try:
+            stages = ", ".join(f"{stage} #{index + 1}"
+                               for index, (stage, _frame) in enumerate(frame_copies))
             self.ollama_status.configure(
                 text=(status.display_text +
-                      " · Local vision model is checking the final screenshot; "
-                      "this does not change calibration values."))
+                      f" · Local vision is locating controls in {len(frame_copies)} "
+                      f"captured screens ({stages})."))
         except Exception:  # noqa: BLE001
             pass
-        frame_copy = frame.copy()
 
         def diagnose() -> None:
             try:
-                self._ollama_ai_report = inspect_game_screenshot(
-                    frame_copy, status.vision_model)
+                self._ollama_ai_report = inspect_game_screenshots(
+                    frame_copies, status.vision_model)
             except Exception as exc:  # model failures never invalidate CV results
-                self._ollama_ai_error = str(exc)
+                self._ollama_ai_error = f"{type(exc).__name__}: {exc}"
             finally:
                 self._ollama_ai_done = True
 
@@ -1921,46 +1933,192 @@ class Calibrator(ctk.CTkToplevel):
                 target=diagnose, name="FishingMacroLocalVision", daemon=True)
             self._ollama_ai_thread.start()
             self.after(250, self._poll_local_ai_diagnosis)
+            return True
         except Exception as exc:
-            self._ollama_ai_error = str(exc)
+            self._ollama_ai_error = f"{type(exc).__name__}: {exc}"
             self._ollama_ai_done = True
             self._poll_local_ai_diagnosis()
+            return True
 
     def _poll_local_ai_diagnosis(self) -> None:
+        """Apply safe AI proposals, keep stronger OpenCV results, and select a region."""
         if not self.winfo_exists():
             return
         if not self._ollama_ai_done:
             self.after(350, self._poll_local_ai_diagnosis)
             return
+
         status = self._ollama_result
         base = status.display_text if status is not None else "LOCAL AI · Ollama status unavailable"
         report = self._ollama_ai_report
+        cv_updates = getattr(self, "_auto_cv_updates", {}) or {}
+        ai_updates = {}
+        ai_keys: tuple[str, ...] = ()
+        if report is not None and self._auto_ai_frames:
+            sample_frame = self._auto_ai_frames[0][1]
+            height, width = sample_frame.shape[:2]
+            try:
+                ai_updates = updates_from_ai_regions(
+                    report.regions, width, height)
+            except Exception as exc:  # malformed proposals never invalidate CV results
+                self._ollama_ai_error = (
+                    f"Could not convert the local model's region proposals: {exc}")
+                ai_updates = {}
+
+            # Deterministic OpenCV geometry always wins when it detected the
+            # same control. AI only fills boxes that OpenCV did not propose.
+            ai_updates = merge_ai_region_updates(ai_updates, cv_updates)
+
+            for path, value in ai_updates.items():
+                section, field = path.split(".", 1)
+                setattr(getattr(self.cfg, section), field, value)
+            ai_keys = ai_region_update_keys(ai_updates)
+            for key in ai_keys:
+                self._reviewed.add(key)
+
+        cv_key_map = {
+            "detection.bar_search_left": "bar_search",
+            "detection.bite_left": "bite",
+            "detection.meter_left": "meter",
+            "detection.zone_track_left": "zone_track",
+            "shop.menu_left": "menu",
+            "shop.craft_btn_left": "craft_btn",
+            "shop.craft_button": "craft_button",
+        }
+        cv_keys = tuple(key for path, key in cv_key_map.items()
+                        if path in cv_updates)
+        selected_key = first_reviewable_region_key({
+            **cv_updates,
+            **ai_updates,
+        })
+
+        # Prefer the screenshot that actually contains the selected AI box;
+        # otherwise show the matching stage capture, then fall back to the
+        # final live frame. This prevents the editor opening on an unrelated
+        # frame after a correct earlier-stage detection.
+        selected_frame = None
+        selected_sample_index = None
+        stage_for_key = {
+            "bar_search": "FISHING", "bite": "FISHING", "meter": "FISHING",
+            "menu": "FISHERMAN", "craft_btn": "CRAFT",
+        }
+        if selected_key and report is not None:
+            region_key = {
+                "bar_search": "reel_bar",
+                "bite": "bite_marker",
+                "meter": "cast_meter",
+                "menu": "fisherman_menu",
+                "craft_btn": "craft_button",
+            }.get(selected_key)
+            region = next((
+                item for item in report.regions
+                if item.key == region_key
+                and any(path in ai_updates for path in {
+                    "bar_search": ("detection.bar_search_left",),
+                    "bite": ("detection.bite_left",),
+                    "meter": ("detection.meter_left",),
+                    "menu": ("shop.menu_left",),
+                    "craft_btn": ("shop.craft_btn_left",),
+                }.get(selected_key, ()))
+            ), None)
+            if region is not None:
+                selected_sample_index = region.frame_index
+        if selected_sample_index is not None and 0 <= selected_sample_index < len(self._auto_ai_frames):
+            selected_frame = self._auto_ai_frames[selected_sample_index][1]
+        elif selected_key:
+            target_stage = stage_for_key.get(selected_key)
+            selected_frame = next(
+                (frame for stage, frame in self._auto_ai_frames
+                 if stage == target_stage),
+                None,
+            )
+        if selected_frame is None:
+            selected_frame = self._auto_frame
+
+        if selected_frame is not None and self._auto_window is not None:
+            try:
+                self.win = self._auto_window
+                self.found = True
+                self._shot = Image.fromarray(selected_frame[:, :, ::-1])
+                self.zoom_shot_btn.configure(state="normal")
+                self._fit()
+            except Exception as exc:  # screenshot display must not invalidate candidates
+                self._set_interaction(
+                    f"Regions were inspected, but the preview could not be refreshed: {exc}",
+                    WARNING)
+
+        if selected_key and selected_key in self.buttons:
+            self.select(selected_key)
+        self._update_progress()
+
         if report is not None:
             controls = ", ".join(report.visible_controls) or "none clearly identified"
-            text = (
-                f"{base}\nSCREEN CHECK ({report.model}) · {report.screen_state} · "
-                f"visible: {controls}. {report.summary} "
-                f"Next: {report.next_instruction} "
-                "Advisory only; OpenCV detections and your review control calibration."
-            )
+            if ai_keys:
+                ai_labels = {
+                    "bar_search": "reel-bar search area",
+                    "bite": "bite-marker search area",
+                    "meter": "cast-meter search area",
+                    "menu": "Fisherman menu area",
+                    "craft_btn": "Craft-button search area",
+                }
+                labels = ", ".join(ai_labels[key] for key in ai_keys)
+                text = (
+                    f"AI CALIBRATION · inspected {len(self._auto_ai_frames)} captured screens. "
+                    f"Proposed: {labels}. Selected: {ai_labels.get(selected_key, selected_key)}. "
+                    "Check the highlighted outline against the screenshot, adjust if needed, "
+                    "then press Save calibration. No click points or game actions were generated."
+                )
+                color = SUCCESS
+            elif selected_key:
+                text = (
+                    f"OpenCV confirmed {', '.join(cv_keys)}. Local vision checked "
+                    f"{len(self._auto_ai_frames)} captured screens but added no additional region. "
+                    "The highlighted control is ready for review; press Save calibration "
+                    "only after the outline matches the real UI."
+                )
+                color = SUCCESS
+            else:
+                text = (
+                    f"Local vision inspected {len(self._auto_ai_frames)} captured screens. "
+                    f"Visible: {controls}. It did not return a safe, stage-matched region box. "
+                    f"{report.summary} Next: {report.next_instruction} "
+                    "No calibration was changed. Keep the relevant control visible during "
+                    "its labelled stage and try again, or adjust it manually."
+                )
+                color = WARNING
         else:
-            text = base + " · Local screen check unavailable: " + (
-                self._ollama_ai_error or "no response"
-            ) + ". Built-in calibration results are unchanged."
+            if selected_key:
+                text = (
+                    f"OpenCV proposed {', '.join(cv_keys)} and selected {selected_key}. "
+                    "Review the outline, then press Save calibration. Local vision was unavailable: "
+                    + (self._ollama_ai_error or "no response.")
+                )
+                color = SUCCESS
+            else:
+                text = (
+                    "No safe region was detected in this pass. The captured Roblox screenshot "
+                    "is now displayed, so you can inspect it and select a region manually. "
+                    "OpenCV evidence counts: " + ", ".join(
+                        f"{key} {value}" for key, value in self._auto_counts.items())
+                    + ". Local vision unavailable: " +
+                    (self._ollama_ai_error or "Ollama vision model not available.")
+                )
+                color = WARNING
+
         try:
-            self.ollama_status.configure(text=text)
+            self.ollama_status.configure(
+                text=(base + (
+                    f" · AI located {len(report.regions)} candidate boxes"
+                    if report is not None else
+                    " · AI region check unavailable"
+                )))
         except Exception:  # noqa: BLE001
             pass
+        self._set_interaction(text, color)
 
     # -- automatic calibration -------------------------------------------
     def auto_calibrate(self) -> None:
-        """Run a guided, passive 60-second calibration observation.
-
-        The first 30 seconds are for the fishing UI, the next 15 for the
-        Fisherman dialogue, and the final 15 for Craft. No game input is sent.
-        OpenCV provides coordinates; the optional local vision model only
-        describes the final screen and cannot change settings.
-        """
+        """Observe the three stages, then use local vision to propose missing regions."""
         if self._auto_worker is not None and self._auto_worker.is_alive():
             self._set_interaction("Auto-calibration is already running.", WARNING)
             return
@@ -1982,17 +2140,18 @@ class Calibrator(ctk.CTkToplevel):
         self._auto_report = None
         self._auto_frame = None
         self._auto_window = None
+        self._auto_ai_frames = []
+        self._auto_cv_updates = {}
         self._auto_counts = {}
         self._auto_started_at = time.perf_counter()
         cfg_snapshot = deepcopy(self.cfg)
         duration = AUTO_CALIBRATION_SECONDS
 
         self._set_interaction(
-            "Guided capture started. Follow the 3 stages shown above: fish, Fisherman, "
-            "then Craft if you use it. Keep Roblox visible. No game input will be sent.",
+            "Guided capture started. Follow the 3 stages: fish, open Fisherman, "
+            "then show Craft if you use it. Six representative screenshots will be "
+            "checked locally; no game input will be sent.",
             ACCENT)
-        # Keep a taskbar entry: withdrawing both windows looked like the
-        # application had closed, even though the observer was still running.
         try:
             self._auto_original_title = minimize_for_observation(
                 self.master_app, self)
@@ -2006,17 +2165,24 @@ class Calibrator(ctk.CTkToplevel):
 
         def observe() -> None:
             screen = None
+            ai_frames: list[tuple[str, object]] = []
+            sample_plan = (
+                (5.0, "FISHING"),
+                (22.0, "FISHING"),
+                (33.0, "FISHERMAN"),
+                (43.0, "FISHERMAN"),
+                (48.0, "CRAFT"),
+                (56.0, "CRAFT"),
+            )
+            sample_index = 0
+            last_frame_size = None
             try:
-                # Keep imports and capture initialization inside the worker's
-                # error boundary: even a packaged-import or MSS startup failure
-                # must reach the GUI thread so it can restore both windows.
                 from bloxfish.capture import Screen, find_game_window, focus_game_window
                 screen = Screen()
                 window, found = find_game_window(cfg_snapshot.window_title, screen)
                 if not found:
                     raise RuntimeError(
                         "Roblox client window could not be found after hiding the editor.")
-                # Bring the real client forward; do not interact with the game.
                 if not focus_game_window(cfg_snapshot.window_title):
                     raise RuntimeError(
                         "Could not bring the Roblox client to the foreground. "
@@ -2029,9 +2195,6 @@ class Calibrator(ctk.CTkToplevel):
                 deadline = time.perf_counter() + duration
                 last_window_check = time.perf_counter()
                 while time.perf_counter() < deadline and not self._auto_cancel.is_set():
-                    # Reacquire the client rectangle periodically so moving or
-                    # resizing the Roblox window does not make MSS sample stale
-                    # desktop coordinates for the rest of the calibration.
                     now = time.perf_counter()
                     if now - last_window_check >= 1.0:
                         current_window, still_found = find_game_window(
@@ -2042,13 +2205,39 @@ class Calibrator(ctk.CTkToplevel):
                                 "and unobstructed, then run Auto-calibrate again.")
                         window = current_window
                         last_window_check = now
+
                     frame = screen.grab(window)
+                    frame_size = tuple(frame.shape[:2])
+                    if last_frame_size is not None and frame_size != last_frame_size:
+                        # Never mix AI proposals from incompatible client sizes.
+                        ai_frames.clear()
+                    last_frame_size = frame_size
                     session.observe(frame)
                     self._auto_counts = session.observed_counts
                     self._auto_frame = frame
                     self._auto_window = window
+
+                    elapsed = max(0.0, time.perf_counter() - self._auto_started_at)
+                    while (sample_index < len(sample_plan)
+                           and elapsed >= sample_plan[sample_index][0]):
+                        _sample_time, expected_stage = sample_plan[sample_index]
+                        current_stage, _instruction = auto_calibration_stage(elapsed)
+                        if current_stage == expected_stage:
+                            ai_frames.append((expected_stage, frame.copy()))
+                        sample_index += 1
+
                     if self._auto_cancel.wait(.25):
                         break
+
+                # Preserve at least one representative screenshot if capture
+                # completed unusually early or a stage schedule was skipped.
+                if not ai_frames and self._auto_frame is not None:
+                    last_elapsed = max(0.0, time.perf_counter() - self._auto_started_at)
+                    last_stage, _instruction = auto_calibration_stage(
+                        min(last_elapsed, AUTO_CALIBRATION_SECONDS - .001))
+                    if last_stage in ("FISHING", "FISHERMAN", "CRAFT"):
+                        ai_frames.append((last_stage, self._auto_frame.copy()))
+                self._auto_ai_frames = ai_frames
                 self._auto_report = session.finish()
             except Exception as exc:  # report the failure in the GUI thread
                 self._auto_error = str(exc)
@@ -2082,7 +2271,7 @@ class Calibrator(ctk.CTkToplevel):
         self.after(350, self._poll_auto_calibration)
 
     def _poll_auto_calibration(self) -> None:
-        """Refresh progress and apply proposals on the Tk main thread."""
+        """Refresh the screenshot, apply CV results, then let Ollama fill missing regions."""
         if not self.winfo_exists():
             return
         if not self._auto_done:
@@ -2098,9 +2287,8 @@ class Calibrator(ctk.CTkToplevel):
                 f"Craft {counts.get('Craft button', 0)}/2",
             ))
             self._set_interaction(
-                f"{stage} · {remaining}s left · {instruction} · Evidence: {detail}.",
+                f"{stage} · {remaining}s left · {instruction} · OpenCV evidence: {detail}.",
                 ACCENT)
-            # The taskbar title gives a short stage cue while the editor is hidden.
             try:
                 stage_hint = {
                     "FISHING": "cast, bite, reel",
@@ -2115,7 +2303,6 @@ class Calibrator(ctk.CTkToplevel):
             self.after(500, self._poll_auto_calibration)
             return
 
-        # Restore only after the capture worker has released its screen handle.
         try:
             if self._auto_minimized:
                 restore_after_observation(
@@ -2138,34 +2325,27 @@ class Calibrator(ctk.CTkToplevel):
             return
 
         report = self._auto_report
-        frame = self._auto_frame
-        self._start_local_ai_diagnosis(frame)
-        if report is None or not report.updates:
-            latest = self._auto_counts
-            next_steps = []
-            if latest.get("reel bar", 0) < 3:
-                next_steps.append("Fishing: cast and complete the reel minigame so the bar appears.")
-            if latest.get("bite marker", 0) < 3:
-                next_steps.append("Bite: keep fishing until the pink ! marker appears.")
-            if latest.get("cast meter", 0) < 3:
-                next_steps.append("Cast meter: show the vertical charge meter during a cast.")
-            if latest.get("Fisherman menu", 0) < 2:
-                next_steps.append("Fisherman: open the dialogue and leave its choices visible.")
-            if latest.get("Craft button", 0) < 2:
-                next_steps.append("Craft: open the Craft screen and leave its yellow button visible.")
-            detail = " ".join(next_steps) or (
-                "Try another pass with the target game screen unobstructed.")
-            self._set_interaction(
-                "No region met the repeat-confirmation threshold, so nothing was changed. "
-                + detail + " Run Auto-calibrate again, or use the manual controls.",
-                WARNING)
-            return
+        cv_updates = report.updates if report is not None else {}
+        self._auto_cv_updates = dict(cv_updates)
+        # Always show the captured Roblox screenshot, even when no detector
+        # reached its old repeated-evidence threshold.
+        if self._auto_frame is not None and self._auto_window is not None:
+            try:
+                self.win = self._auto_window
+                self.found = True
+                self._shot = Image.fromarray(self._auto_frame[:, :, ::-1])
+                self.zoom_shot_btn.configure(state="normal")
+                self._fit()
+            except Exception as exc:
+                self._set_interaction(
+                    f"The Roblox screen was captured but could not be displayed: {exc}",
+                    WARNING)
 
-        for path, value in report.updates.items():
+        for path, value in cv_updates.items():
             section, field = path.split(".", 1)
             setattr(getattr(self.cfg, section), field, value)
 
-        key_map = {
+        cv_key_map = {
             "detection.bar_search_left": "bar_search",
             "detection.bite_left": "bite",
             "detection.meter_left": "meter",
@@ -2174,39 +2354,49 @@ class Calibrator(ctk.CTkToplevel):
             "shop.craft_btn_left": "craft_btn",
             "shop.craft_button": "craft_button",
         }
-        for path, key in key_map.items():
-            if path in report.updates:
+        for path, key in cv_key_map.items():
+            if path in cv_updates:
                 self._reviewed.add(key)
+        self._update_progress()
 
-        if frame is not None and self._auto_window is not None:
-            self.win = self._auto_window
-            self.found = True
-            self._shot = Image.fromarray(frame[:, :, ::-1])
-            self.zoom_shot_btn.configure(state="normal")
-            self._fit()
-            self._update_progress()
+        if self._start_local_ai_diagnosis(self._auto_ai_frames):
+            if cv_updates:
+                self._set_interaction(
+                    f"OpenCV proposed {len(cv_updates)} values. Local vision is checking "
+                    f"{len(self._auto_ai_frames)} screenshots for any missing controls. "
+                    "The captured Roblox screenshot is ready for review.",
+                    ACCENT)
+            else:
+                self._set_interaction(
+                    f"OpenCV did not confirm a region yet. Local vision is now checking "
+                    f"{len(self._auto_ai_frames)} screenshots from all three stages and "
+                    "will propose only boxes it can locate safely.",
+                    ACCENT)
+            return
 
-        labels = ", ".join(report.counts) if report.counts else "none"
-        missing = []
-        if "reel bar" not in report.counts:
-            missing.append("Fishing: cast and complete the reel minigame.")
-        if "bite marker" not in report.counts:
-            missing.append("Bite: wait for the pink ! marker.")
-        if "cast meter" not in report.counts:
-            missing.append("Cast meter: show the vertical charge meter.")
-        if "Fisherman menu" not in report.counts:
-            missing.append("Fisherman: leave its dialogue choices open.")
-        if "Craft button" not in report.counts:
-            missing.append("Craft: leave the yellow Craft button visible.")
-        next_steps = (" Next pass: " + " ".join(missing)) if missing else (
-            " All five screen elements met their evidence thresholds.")
-        self._set_interaction(
-            f"Auto-calibration found: {labels}. {len(report.updates)} values proposed from "
-            f"{report.frames} frames. Review the outlines, then press Save calibration to keep them."
-            + next_steps +
-            " Unseen controls and manual-only click points were preserved.",
-            SUCCESS if not missing else WARNING)
-        self.redraw()
+        # If Ollama is unavailable, the screenshot and any deterministic
+        # proposals still remain visible and selectable.
+        priority = ("bar_search", "bite", "meter", "menu", "craft_btn",
+                    "zone_track", "craft_button")
+        cv_keys = set(key for path, key in cv_key_map.items() if path in cv_updates)
+        selected_key = next((key for key in priority if key in cv_keys), None)
+        if selected_key and selected_key in self.buttons:
+            self.select(selected_key)
+            self._set_interaction(
+                f"OpenCV confirmed {', '.join(sorted(cv_keys))}. The first confirmed region "
+                f"({selected_key}) is selected. Review its outline and press Save calibration "
+                "only when it matches the screen.",
+                SUCCESS)
+        else:
+            counts = self._auto_counts
+            detail = ", ".join(f"{key}: {value}" for key, value in counts.items())
+            self._set_interaction(
+                "No safe region was detected in this pass. The Roblox screenshot is displayed "
+                "so you can inspect it and select a region manually. OpenCV evidence: "
+                + (detail or "no detections")
+                + ". Local vision is unavailable; connect an installed vision model or adjust "
+                "the relevant box manually.",
+                WARNING)
 
     # -- screenshot -------------------------------------------------------
     def shoot(self) -> None:

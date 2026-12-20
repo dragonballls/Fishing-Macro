@@ -79,12 +79,26 @@ class OllamaStatus:
 
 
 @dataclass(frozen=True)
+class OllamaRegionProposal:
+    """A validated, normalized region found in one captured Roblox screenshot."""
+
+    frame_index: int
+    stage: str
+    key: str
+    bounds: tuple[float, float, float, float]
+    confidence: float
+    evidence: str
+
+
+@dataclass(frozen=True)
 class OllamaVisionReport:
     model: str
     screen_state: str
     visible_controls: tuple[str, ...]
     summary: str
     next_instruction: str
+    regions: tuple[OllamaRegionProposal, ...] = ()
+    frame_states: tuple[tuple[int, str], ...] = ()
 
 
 def _normalise_model_name(name: str) -> str:
@@ -264,59 +278,191 @@ def _clean_model_text(value: Any, fallback: str, limit: int) -> str:
     return cleaned[:limit]
 
 
-def inspect_game_screenshot(
-    frame_bgr: Any,
+_REGION_STAGE = {
+    "reel_bar": "FISHING",
+    "bite_marker": "FISHING",
+    "cast_meter": "FISHING",
+    "fisherman_menu": "FISHERMAN",
+    "craft_button": "CRAFT",
+}
+_STAGE_NAMES = {"FISHING", "FISHERMAN", "CRAFT"}
+
+
+def _valid_region_bounds(key: str, bounds: tuple[float, float, float, float]) -> bool:
+    """Reject implausible model boxes before they can reach calibration."""
+    left, top, right, bottom = bounds
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0 or width > .98 or height > .98:
+        return False
+    ratio = width / max(height, 1e-9)
+    if key == "reel_bar":
+        return width >= .16 and height >= .012 and ratio >= 2.0
+    if key == "bite_marker":
+        return .002 <= width <= .18 and .006 <= height <= .24
+    if key == "cast_meter":
+        return width <= .12 and height >= .035 and height / max(width, 1e-9) >= 1.5
+    if key == "fisherman_menu":
+        return width >= .08 and height >= .05 and width <= .92 and height <= .85
+    if key == "craft_button":
+        return width >= .08 and height >= .01 and 1.2 <= ratio <= 12.0
+    return False
+
+
+def _parse_region_proposals(
+    payload: dict[str, Any],
+    stages: tuple[str, ...],
+) -> tuple[OllamaRegionProposal, ...]:
+    """Validate model geometry; ignore unknown keys, stages, and malformed boxes."""
+    raw_regions = payload.get("regions")
+    if not isinstance(raw_regions, list):
+        return ()
+    by_identity: dict[tuple[int, str], OllamaRegionProposal] = {}
+    for item in raw_regions[:40]:
+        if not isinstance(item, dict):
+            continue
+        index = item.get("frame_index")
+        if type(index) is not int or not 0 <= index < len(stages):
+            continue
+        key = item.get("key")
+        if (not isinstance(key, str) or key not in _REGION_STAGE
+                or stages[index] != _REGION_STAGE[key]):
+            continue
+        raw_bounds = item.get("bounds", item.get("coords"))
+        if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 4:
+            continue
+        try:
+            bounds = tuple(float(value) for value in raw_bounds)
+            confidence = float(item.get("confidence"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if any(not (value == value and abs(value) != float("inf")) for value in bounds):
+            continue
+        if any(value < 0.0 or value > 1.0 for value in bounds):
+            continue
+        if not (confidence == confidence and 0.0 <= confidence <= 1.0):
+            continue
+        if confidence < .55 or not _valid_region_bounds(key, bounds):
+            continue
+        evidence = _clean_model_text(item.get("evidence"), "", 160)
+        if len(evidence) < 6:
+            continue
+        proposal = OllamaRegionProposal(
+            frame_index=index,
+            stage=stages[index],
+            key=key,
+            bounds=bounds,
+            confidence=confidence,
+            evidence=evidence,
+        )
+        identity = (index, key)
+        prior = by_identity.get(identity)
+        if prior is None or proposal.confidence > prior.confidence:
+            by_identity[identity] = proposal
+    return tuple(sorted(
+        by_identity.values(),
+        key=lambda proposal: (proposal.frame_index, proposal.key),
+    ))
+
+
+def inspect_game_screenshots(
+    samples: Any,
     model: str,
     *,
-    timeout: float = 60.0,
+    timeout: float = 120.0,
 ) -> OllamaVisionReport:
-    """Ask an installed local vision model for a screen-state diagnosis only.
+    """Inspect multiple stage-labelled frames and return cautious region proposals.
 
-    This intentionally does not ask for coordinates. Coordinate geometry is
-    produced by the repeat-confirmed OpenCV detectors and reviewed in the GUI.
+    All frames are from the local Roblox client. Boxes are normalized to each
+    frame, checked against a strict per-control shape, and still require review
+    in the calibration editor. This function cannot create click points.
     """
     if not isinstance(model, str) or not model.strip() or len(model) > 160:
         raise OllamaError("No valid local vision model was selected.")
+    if not isinstance(samples, (list, tuple)) or not 1 <= len(samples) <= 8:
+        raise OllamaError("The local screen check needs between one and eight captured frames.")
+
     try:
         import cv2
-        if (getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.shape[2] < 3
-                or frame_bgr.size == 0):
-            raise OllamaError("The captured game frame is invalid.")
-        ok, encoded = cv2.imencode(
-            ".jpg", frame_bgr[:, :, :3],
-            [int(cv2.IMWRITE_JPEG_QUALITY), 82],
-        )
+        images: list[str] = []
+        stages: list[str] = []
+        for sample in samples:
+            if not isinstance(sample, (list, tuple)) or len(sample) != 2:
+                raise OllamaError("A captured calibration sample is malformed.")
+            stage, frame_bgr = sample
+            if not isinstance(stage, str) or stage.strip().upper() not in _STAGE_NAMES:
+                raise OllamaError("A captured calibration sample has an unknown stage.")
+            if (getattr(frame_bgr, "ndim", 0) != 3 or frame_bgr.shape[2] < 3
+                    or frame_bgr.size == 0):
+                raise OllamaError("One of the captured game frames is invalid.")
+            frame = frame_bgr[:, :, :3]
+            height, width = frame.shape[:2]
+            if width < 200 or height < 160:
+                raise OllamaError("One of the captured game frames is too small.")
+            # Keep visual UI legible while limiting RAM/context use on 4 GB GPUs.
+            longest = max(width, height)
+            if longest > 768:
+                scale = 768.0 / longest
+                frame = cv2.resize(
+                    frame,
+                    (max(1, int(round(width * scale))),
+                     max(1, int(round(height * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            ok, encoded = cv2.imencode(
+                ".jpg", frame,
+                [int(cv2.IMWRITE_JPEG_QUALITY), 78],
+            )
+            if not ok:
+                raise OllamaError("Could not encode a captured screenshot for local analysis.")
+            images.append(base64.b64encode(encoded.tobytes()).decode("ascii"))
+            stages.append(stage.strip().upper())
     except OllamaError:
         raise
     except Exception as exc:
-        raise OllamaError("Could not prepare the screenshot for local analysis.") from exc
-    if not ok:
-        raise OllamaError("Could not encode the screenshot for local analysis.")
-    image_data = base64.b64encode(encoded.tobytes()).decode("ascii")
+        raise OllamaError("Could not prepare the screenshots for local analysis.") from exc
+
+    stage_guide = "; ".join(
+        f"image {index} = {stage}" for index, stage in enumerate(stages))
     prompt = (
-        "You are a read-only screen helper for the Blox Fruits fishing macro. "
-        "Inspect this one screenshot of the Roblox client. Do not invent hidden controls "
-        "or coordinates. Return one JSON object with exactly these fields: "
-        "screen_state, visible_controls, summary, next_instruction. "
-        "screen_state must be one of: normal_gameplay, reel_minigame, bite_marker, "
-        "charge_meter, catch_popup, learn_popup, npc_menu, craft_window, unknown. "
-        "visible_controls must be a list containing only any of: reel bar, bite marker, "
-        "cast meter, Fisherman menu, Craft button. List a control only when clearly "
-        "visible. summary must briefly state what is visible. next_instruction must "
-        "tell the user one practical next action for the calibration sequence. "
-        "Return JSON only. Never provide key presses, clicks, or game actions."
+        "You are a precise, read-only visual calibration assistant for the Blox Fruits "
+        "fishing macro. Inspect every supplied Roblox screenshot. " + stage_guide + ". "
+        "The images are in the exact order described. Return one JSON object with "
+        "screen_states, visible_controls, regions, summary, and next_instruction. "
+        "For every image, screen_states may contain {frame_index, state}, where state "
+        "is one of normal_gameplay, reel_minigame, bite_marker, charge_meter, catch_popup, "
+        "learn_popup, npc_menu, craft_window, unknown. visible_controls may contain only "
+        "reel bar, bite marker, cast meter, Fisherman menu, Craft button. "
+        "For each clearly visible calibration target, add one regions item with "
+        "{frame_index, key, bounds, confidence, evidence}. key must be one of "
+        "reel_bar, bite_marker, cast_meter, fisherman_menu, craft_button. bounds must be "
+        "four normalized numbers [left, top, right, bottom], each from 0 to 1, measured "
+        "against that image's full Roblox client area, with right greater than left and "
+        "bottom greater than top. Do not return pixel coordinates. "
+        "reel_bar: box the complete horizontal reel rail and the thin progress strip "
+        "immediately beneath it; do not box health, energy, mastery, or player HUD bars. "
+        "bite_marker: box only the pink exclamation marker above the avatar, not the "
+        "avatar or player list. cast_meter: box the narrow vertical green cast-charge "
+        "meter beside the character, not the health bars. fisherman_menu: box the "
+        "visible stack of Fisherman action choice rows, excluding the yellow name banner "
+        "and unrelated HUD. craft_button: box the yellow Craft button itself, not the "
+        "whole Craft panel. Do not guess controls which are absent or obscured. "
+        "Only propose regions for the stage assigned to that image: the three fishing "
+        "keys in FISHING, fisherman_menu in FISHERMAN, craft_button in CRAFT. "
+        "confidence is a number from 0 to 1. evidence must name the visual feature "
+        "you used. If no target is clearly visible in an image, return no region for it. "
+        "Never propose click points, key presses, or game actions. Return JSON only."
     )
     body = {
         "model": model,
         "messages": [{
             "role": "user",
             "content": prompt,
-            "images": [image_data],
+            "images": images,
         }],
         "stream": False,
         "format": "json",
         "keep_alive": 0,
-        "options": {"temperature": 0.0, "num_predict": 240},
+        "options": {"temperature": 0.0, "num_predict": 850, "num_ctx": 4096},
     }
     request = urllib.request.Request(
         DEFAULT_OLLAMA_URL + "/api/chat",
@@ -326,7 +472,7 @@ def inspect_game_screenshot(
     )
     try:
         with urllib.request.urlopen(request, timeout=max(1.0, float(timeout))) as response:
-            raw = json.loads(response.read(1_000_000).decode("utf-8"))
+            raw = json.loads(response.read(2_000_000).decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -345,28 +491,67 @@ def inspect_game_screenshot(
     message = raw.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     parsed = _decode_json_object(content)
-    state = parsed.get("screen_state")
-    if state not in _SCREEN_STATES:
-        state = "unknown"
+
+    raw_states = parsed.get("screen_states")
+    if not isinstance(raw_states, list):
+        single_state = parsed.get("screen_state")
+        raw_states = [
+            {"frame_index": index, "state": single_state}
+            for index in range(len(stages))
+        ]
+    frame_states = []
+    for item in raw_states[:len(stages) * 2]:
+        if not isinstance(item, dict):
+            continue
+        index = item.get("frame_index")
+        state = item.get("state")
+        if (type(index) is int and 0 <= index < len(stages)
+                and isinstance(state, str) and state in _SCREEN_STATES):
+            frame_states.append((index, state))
+    state = next((item[1] for item in frame_states
+                  if item[1] != "unknown"), "unknown")
     visible = parsed.get("visible_controls")
     if not isinstance(visible, list):
         visible = []
-    controls = tuple(
-        name for name in _VISIBLE_CONTROLS
-        if name in visible
-    )
+    controls = [name for name in _VISIBLE_CONTROLS if name in visible]
+    regions = _parse_region_proposals(parsed, tuple(stages))
+    derived_controls = {
+        "reel_bar": "reel bar",
+        "bite_marker": "bite marker",
+        "cast_meter": "cast meter",
+        "fisherman_menu": "Fisherman menu",
+        "craft_button": "Craft button",
+    }
+    for key in derived_controls:
+        if any(region.key == key for region in regions):
+            label = derived_controls[key]
+            if label not in controls:
+                controls.append(label)
     return OllamaVisionReport(
         model=model,
         screen_state=state,
-        visible_controls=controls,
+        visible_controls=tuple(name for name in _VISIBLE_CONTROLS if name in controls),
         summary=_clean_model_text(
             parsed.get("summary"),
-            "The local model inspected the current game screen.",
-            200,
+            "The local model inspected the captured Roblox screens.",
+            220,
         ),
         next_instruction=_clean_model_text(
             parsed.get("next_instruction"),
-            "Continue with the next stage shown in the calibration workspace.",
-            240,
+            "Review the proposed regions before saving the calibration.",
+            260,
         ),
+        regions=regions,
+        frame_states=tuple(frame_states),
     )
+
+
+def inspect_game_screenshot(
+    frame_bgr: Any,
+    model: str,
+    *,
+    timeout: float = 60.0,
+) -> OllamaVisionReport:
+    """Backward-compatible single-frame screenshot inspection."""
+    return inspect_game_screenshots(
+        [("FISHING", frame_bgr)], model, timeout=timeout)
