@@ -187,50 +187,50 @@ class VerifiedDownloadTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
-    def test_helper_replaces_after_parent_exits_and_removes_backup(self):
-        with tempfile.TemporaryDirectory() as temp:
-            target = Path(temp) / "FishingMacro.exe"
-            staged = Path(temp) / "staged.exe"
-            original = b"old executable"
+    def test_helper_writes_separate_powershell_process_and_waits_for_parent(self):
+        with tempfile.TemporaryDirectory(prefix="Fishing Macro O'Brien ") as temp:
+            folder = Path(temp)
+            target = folder / "FishingMacro.exe"
+            staged = folder / "staged.exe"
+            target.write_bytes(b"old executable")
             replacement = b"verified new executable"
-            target.write_bytes(original)
             staged.write_bytes(replacement)
             digest = hashlib.sha256(replacement).hexdigest()
-            process = MagicMock()
-            process.poll.return_value = None
-            with patch.object(updater.sys, "executable", str(target)), \
-                 patch.object(updater, "_wait_for_parent_exit", return_value=True), \
-                 patch.object(updater.subprocess, "Popen", return_value=process), \
-                 patch.object(updater.time, "sleep"), \
-                 patch.object(updater, "_show_update_message") as show:
+            with patch.object(updater.sys, "platform", "win32"), \
+                 patch("shutil.which", return_value="powershell.exe"), \
+                 patch("subprocess.Popen") as popen:
                 result = updater.apply_staged_update(
                     str(staged), str(target), "1234", digest)
             self.assertEqual(result, 0)
-            self.assertEqual(target.read_bytes(), replacement)
-            self.assertFalse(target.with_name(target.name + ".previous").exists())
-            show.assert_not_called()
+            script_path = folder / "apply-update.ps1"
+            self.assertTrue(script_path.is_file())
+            script = script_path.read_text(encoding="utf-8-sig")
+            self.assertIn("WaitForExit(60000)", script)
+            self.assertIn("Get-FileHash", script)
+            self.assertIn("WaitForExit(12000)", script)
+            self.assertIn(".previous", script)
+            self.assertIn("previous version was restored", script)
+            self.assertIn("O''Brien", script)
+            command = popen.call_args.args[0]
+            self.assertEqual(command[0], "powershell.exe")
+            self.assertIn("-ExecutionPolicy", command)
+            self.assertIn("-File", command)
+            self.assertNotEqual(command[0], str(target))
 
-    def test_helper_restores_previous_executable_when_new_process_exits(self):
+    def test_helper_rejects_checksum_mismatch_before_spawning(self):
         with tempfile.TemporaryDirectory() as temp:
-            target = Path(temp) / "FishingMacro.exe"
-            staged = Path(temp) / "staged.exe"
-            original = b"old executable"
-            replacement = b"new executable"
-            target.write_bytes(original)
-            staged.write_bytes(replacement)
-            digest = hashlib.sha256(replacement).hexdigest()
-            process = MagicMock()
-            process.poll.return_value = 1
-            with patch.object(updater.sys, "executable", str(target)), \
-                 patch.object(updater, "_wait_for_parent_exit", return_value=True), \
-                 patch.object(updater.subprocess, "Popen", return_value=process), \
-                 patch.object(updater.time, "sleep"), \
-                 patch.object(updater, "_show_update_message") as show:
-                result = updater.apply_staged_update(
-                    str(staged), str(target), "1234", digest)
-            self.assertEqual(result, 1)
-            self.assertEqual(target.read_bytes(), original)
-            show.assert_called_once()
+            folder = Path(temp)
+            target = folder / "FishingMacro.exe"
+            staged = folder / "staged.exe"
+            target.write_bytes(b"old executable")
+            staged.write_bytes(b"tampered new executable")
+            with patch.object(updater.sys, "platform", "win32"), \
+                 patch("shutil.which", return_value="powershell.exe"), \
+                 patch("subprocess.Popen") as popen:
+                with self.assertRaisesRegex(UpdateError, "SHA-256"):
+                    updater.apply_staged_update(
+                        str(staged), str(target), "1234", "0" * 64)
+            popen.assert_not_called()
 
     def test_launch_requires_frozen_windows_executable(self):
         with patch.object(updater, "is_frozen_windows_app", return_value=False):
@@ -238,5 +238,7 @@ class HelperTests(unittest.TestCase):
                 updater.launch_update_helper("missing.exe", "0" * 64)
 
 
+if __name__ == "__main__":
+    unittest.main()
 if __name__ == "__main__":
     unittest.main()
