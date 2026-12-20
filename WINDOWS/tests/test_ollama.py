@@ -174,11 +174,11 @@ class OllamaVisionInspectionTests(unittest.TestCase):
             json.loads(call.args[0].data.decode("utf-8"))
             for call in opened.call_args_list
         ]
-        self.assertEqual(
-            [body["messages"][0]["content"].split("stage: ", 1)[-1][:7]
-             for body in request_bodies],
-            ["FISHING", "FISHERMAN", "CRAFT"],
-        )
+        for stage, body in zip(("FISHING", "FISHERMAN", "CRAFT"), request_bodies):
+            self.assertIn(
+                f"same stage: {stage}.",
+                body["messages"][0]["content"],
+            )
         self.assertTrue(all(len(body["messages"][0]["images"]) == 1
                             for body in request_bodies))
         self.assertEqual([body["keep_alive"] for body in request_bodies],
