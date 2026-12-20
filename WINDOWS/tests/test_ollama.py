@@ -187,6 +187,32 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         self.assertIn("reel bar", report.visible_controls)
         self.assertIn("Craft button", report.visible_controls)
 
+    def test_ignores_unhashable_model_keys_and_states(self):
+        result = {
+            "screen_states": [
+                {"frame_index": 0, "state": ["not", "a", "state"]},
+            ],
+            "visible_controls": [],
+            "regions": [
+                {
+                    "frame_index": 0,
+                    "key": ["not", "a", "key"],
+                    "bounds": [0.1, 0.4, 0.9, 0.55],
+                    "confidence": 0.99,
+                    "evidence": "untrusted model key",
+                },
+            ],
+            "summary": "Malformed values should be ignored.",
+            "next_instruction": "Review the screenshot.",
+        }
+        with patch("urllib.request.urlopen",
+                   return_value=self.make_response(json.dumps(result))):
+            report = inspect_game_screenshots(
+                [("FISHING", self.make_samples()[0][1])], "qwen2.5vl:3b")
+        self.assertEqual(report.screen_state, "unknown")
+        self.assertEqual(report.frame_states, ())
+        self.assertEqual(report.regions, ())
+
     def test_rejects_invalid_confidence_coordinates_indices_and_evidence(self):
         result = {
             "screen_states": [{"frame_index": 0, "state": "normal_gameplay"}],
