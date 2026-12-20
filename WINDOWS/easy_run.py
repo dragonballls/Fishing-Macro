@@ -39,15 +39,6 @@ ASSETS = (Path(_asset_override).expanduser().resolve()
 
 sys.path.insert(0, str(ROOT))
 
-# The one-file Windows updater re-enters this executable with a private helper
-# argument. Handle it before initializing CustomTkinter or the fishing engine.
-if len(sys.argv) > 1 and sys.argv[1] == "--apply-update":
-    from bloxfish.updater import apply_staged_update
-    if len(sys.argv) != 6:
-        raise SystemExit(2)
-    raise SystemExit(apply_staged_update(
-        sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
-
 from _bootstrap import ensure_requirements          # noqa: E402
 
 # Card key -> image filename in assets/gui/. Add the PNGs yourself.
