@@ -129,6 +129,7 @@ class GuideTests(unittest.TestCase):
         self.assertIn("SHA-256 checksum", self.content)
         self.assertIn("Restart for v", self.content)
         self.assertIn("release-1838", self.parser.ids)
+        self.assertIn("release-1839", self.parser.ids)
 
     def test_release_fixes_have_searchable_answers_and_honest_limits(self):
         answers = {faq["id"]: faq for faq in self.parser.faqs}
