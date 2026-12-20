@@ -115,7 +115,7 @@ class AIAutoCalibrationProposalTests(unittest.TestCase):
 
     def test_ai_boxes_are_clamped_and_small_search_regions_expanded(self):
         proposals = [
-            self.proposal("craft_button", "CRAFT", (.96, .94, .999, .989)),
+            self.proposal("craft_button", "CRAFT", (.89, .94, .99, .99)),
         ]
         updates = updates_from_ai_regions(proposals, 960, 540)
         self.assertIn("shop.craft_btn_left", updates)
