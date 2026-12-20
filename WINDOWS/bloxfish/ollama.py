@@ -404,6 +404,33 @@ def _normalise_model_bounds(item: dict[str, Any],
     return bounds
 
 
+def _decode_region_response(text: str) -> dict[str, Any]:
+    """Accept the documented Qwen JSON array as well as object-wrapped output."""
+    try:
+        payload = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        candidate = text.strip() if isinstance(text, str) else ""
+        array_start, array_end = candidate.find("["), candidate.rfind("]")
+        if array_start >= 0 and array_end > array_start:
+            try:
+                payload = json.loads(candidate[array_start:array_end + 1])
+            except json.JSONDecodeError:
+                payload = _decode_json_object(candidate)
+        else:
+            payload = _decode_json_object(candidate)
+
+    if isinstance(payload, list):
+        return {"regions": payload}
+    if not isinstance(payload, dict):
+        raise OllamaError("The local vision model returned an unexpected region response.")
+    # Qwen frequently emits one object or a list of box objects directly.
+    if "regions" not in payload and any(
+        name in payload for name in ("bbox_2d", "pixel_bounds", "bounds")
+    ):
+        return {"regions": [payload]}
+    return payload
+
+
 def _parse_region_proposals(
     payload: dict[str, Any],
     stages: tuple[str, ...],
@@ -657,7 +684,7 @@ def inspect_game_screenshots(
                 raise OllamaError("Ollama returned an unexpected chat response.")
             message = raw.get("message")
             content = message.get("content") if isinstance(message, dict) else None
-            parsed = _decode_json_object(content)
+            parsed = _decode_region_response(content)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
