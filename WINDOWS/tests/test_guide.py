@@ -121,7 +121,11 @@ class GuideTests(unittest.TestCase):
         self.assertIn("qwen3:4b", self.content)
         self.assertIn("qwen3:8b", self.content)
         self.assertIn("No model is downloaded", self.content)
+        self.assertIn("Connect Ollama", self.content)
         self.assertIn("OpenCV's repeated detections produce all coordinates", self.content)
+        self.assertIn("SHA-256 checksum", self.content)
+        self.assertIn("Restart for v", self.content)
+        self.assertIn("release-1837", self.parser.ids)
 
     def test_release_fixes_have_searchable_answers_and_honest_limits(self):
         answers = {faq["id"]: faq for faq in self.parser.faqs}
