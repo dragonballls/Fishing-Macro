@@ -133,8 +133,7 @@ local screenshot inspection, while qwen3 text models are not used as vision mode
 During guided calibration the app retains up to ten stage-labelled Roblox screenshots:
 four fishing, three Fisherman, and three Craft. The stage clock begins after Roblox
 has been focused, so app startup time does not consume capture windows. Local vision
-analyzes each stage separately to reduce ambiguity. It accepts normalized, Qwen
-0–1000, and explicitly marked pixel coordinates, and reports why candidate boxes
+analyzes each stage separately to reduce ambiguity. It accepts normalized, Qwen2.5-VL absolute pixel, and explicitly marked 0–1000 coordinates, and reports why candidate boxes
 were rejected. OpenCV results still take priority; AI proposals remain review-only
 until the user confirms them in the calibration editor.
 You must inspect the outline and press Save calibration; no click points, game
