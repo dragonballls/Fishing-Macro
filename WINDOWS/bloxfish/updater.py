@@ -326,58 +326,95 @@ def launch_update_helper(staged_executable: str | Path, expected_sha256: str) ->
         raise UpdateError(f"Could not start the update helper: {exc}") from exc
 
 
-def _wait_for_parent_exit(pid: int, timeout: float = 60.0) -> bool:
-    """Wait until the original GUI process exits before touching its EXE."""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = [
-            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel32.WaitForSingleObject.restype = wintypes.DWORD
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
-        synchronize = 0x00100000
-        handle = kernel32.OpenProcess(synchronize, False, pid)
-        if not handle:
-            # ERROR_INVALID_PARAMETER means the process has already exited.
-            return ctypes.get_last_error() == 87
-        try:
-            result = kernel32.WaitForSingleObject(
-                handle, max(1, int(timeout * 1000)))
-            return result == 0
-        finally:
-            kernel32.CloseHandle(handle)
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return True
-        time.sleep(0.1)
-    return False
+def _powershell_quote(value: str | Path) -> str:
+    """Quote a filesystem path as a PowerShell single-quoted literal."""
+    return "'" + str(value).replace("'", "''") + "'"
 
 
-def _show_update_message(message: str, *, error: bool = False) -> None:
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.MessageBoxW.argtypes = [
-            wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
-        user32.MessageBoxW.restype = ctypes.c_int
-        user32.MessageBoxW(
-            None, message, "Fishing Macro updater", 0x10 if error else 0x40)
-    except Exception:
-        pass
+def _build_powershell_update_script(
+    staged: Path,
+    target: Path,
+    parent_pid: int,
+    expected_sha256: str,
+) -> str:
+    """Create a separate-process installer; PowerShell itself never locks the EXE."""
+    staged_ps = _powershell_quote(staged)
+    target_ps = _powershell_quote(target)
+    return f"""$ErrorActionPreference = 'Stop'
+$staged = {staged_ps}
+$target = {target_ps}
+$parentPid = {parent_pid}
+$expected = '{expected_sha256.casefold()}'
+$folder = Split-Path -Parent $target
+$backup = $target + '.previous'
+$temp = $target + '.update.tmp'
+$failed = $target + '.failed'
+try {{
+    $parent = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
+    if ($null -ne $parent -and -not $parent.WaitForExit(60000)) {{
+        throw 'The previous Fishing Macro process did not close in time.'
+    }}
+    if (-not (Test-Path -LiteralPath $staged -PathType Leaf)) {{
+        throw 'The verified staged update is missing.'
+    }}
+    $actual = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {{
+        throw 'The staged update failed SHA-256 verification.'
+    }}
+    Copy-Item -LiteralPath $staged -Destination $temp -Force
+    $copied = (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($copied -ne $expected) {{
+        throw 'The copied update failed SHA-256 verification.'
+    }}
+    if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force }}
+    Move-Item -LiteralPath $target -Destination $backup -Force
+    try {{
+        Move-Item -LiteralPath $temp -Destination $target -Force
+    }} catch {{
+        Move-Item -LiteralPath $backup -Destination $target -Force
+        throw
+    }}
+    $newProcess = Start-Process -FilePath $target -WorkingDirectory $folder -PassThru
+    if ($newProcess.WaitForExit(12000)) {{
+        Move-Item -LiteralPath $target -Destination $failed -Force
+        Move-Item -LiteralPath $backup -Destination $target -Force
+        Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
+        throw 'The updated app exited during startup. The previous version was restored.'
+    }}
+    Remove-Item -LiteralPath $backup -Force
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+}} catch {{
+    $message = $_.Exception.Message
+    if (Test-Path -LiteralPath $backup) {{
+        try {{
+            if (Test-Path -LiteralPath $target) {{
+                Move-Item -LiteralPath $target -Destination $failed -Force
+                Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue
+            }}
+            Move-Item -LiteralPath $backup -Destination $target -Force
+        }} catch {{
+            $message += ' The automatic restore also failed; previous executable is at ' + $backup
+        }}
+    }}
+    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    try {{
+        Add-Type -AssemblyName System.Windows.Forms
+        $newLine = [Environment]::NewLine
+        $dialogText = 'Fishing Macro could not finish the update.' + $newLine + $newLine +
+            $message + $newLine + $newLine +
+            'The previous version was kept or restored when possible.'
+        [System.Windows.Forms.MessageBox]::Show(
+            $dialogText,
+            'Fishing Macro updater',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    }} catch {{}}
+    if (Test-Path -LiteralPath $target -PathType Leaf) {{
+        try {{ Start-Process -FilePath $target -WorkingDirectory $folder | Out-Null }} catch {{}}
+    }}
+    exit 1
+}}
 
 
 def apply_staged_update(
@@ -386,76 +423,50 @@ def apply_staged_update(
     parent_pid_text: str,
     expected_sha256: str,
 ) -> int:
-    """Helper entry point. Replaces the EXE with rollback if the new build exits."""
-    staged = Path(staged_path).resolve()
-    target = Path(target_path).resolve()
-    temporary = target.with_name(target.name + ".update.tmp")
-    backup = target.with_name(target.name + ".previous")
-    failed = target.with_name(target.name + ".failed")
-    replaced = False
-
+    """Launch a separate PowerShell process to replace and restart the Windows EXE."""
+    staged = Path(staged_path).expanduser().resolve()
+    target = Path(target_path).expanduser().resolve()
+    if os.name != "nt":
+        raise UpdateError("The automatic updater requires Windows.")
+    if not staged.is_file() or staged.suffix.casefold() != ".exe":
+        raise UpdateError("The staged update executable is missing or invalid.")
+    if target.suffix.casefold() != ".exe" or not target.is_file():
+        raise UpdateError("The installed application path is missing or invalid.")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256 or ""):
+        raise UpdateError("The update checksum is invalid.")
     try:
-        try:
-            parent_pid = int(parent_pid_text)
-        except (TypeError, ValueError) as exc:
-            raise UpdateError("The original app process ID is invalid.") from exc
-        if target != Path(sys.executable).resolve() or target.suffix.casefold() != ".exe":
-            raise UpdateError("The updater was not launched from the target application.")
-        if not staged.is_file() or not re.fullmatch(
-            r"[0-9a-fA-F]{64}", expected_sha256 or ""
-        ):
-            raise UpdateError("The staged update or checksum is invalid.")
-        if _sha256_file(staged) != expected_sha256.casefold():
-            raise UpdateError("The staged update failed SHA-256 verification.")
-        if not _wait_for_parent_exit(parent_pid):
-            raise UpdateError("The previous app did not close in time; the update was not applied.")
+        parent_pid = int(parent_pid_text)
+    except (TypeError, ValueError) as exc:
+        raise UpdateError("The original app process ID is invalid.") from exc
+    if parent_pid <= 0:
+        raise UpdateError("The original app process ID is invalid.")
+    if _sha256_file(staged) != expected_sha256.casefold():
+        raise UpdateError("The staged executable failed its final SHA-256 verification.")
 
-        shutil.copy2(staged, temporary)
-        if _sha256_file(temporary) != expected_sha256.casefold():
-            raise UpdateError("The copied update failed SHA-256 verification.")
-        backup.unlink(missing_ok=True)
-        os.replace(target, backup)
-        replaced = True
-        try:
-            os.replace(temporary, target)
-        except Exception:
-            os.replace(backup, target)
-            replaced = False
-            raise
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        raise UpdateError("Windows PowerShell was not found; the current app was not changed.")
 
-        new_process = subprocess.Popen([str(target)], cwd=str(target.parent))
-        # Give the new GUI enough time to unpack and reach its normal event loop.
-        time.sleep(12.0)
-        if new_process.poll() is not None:
-            os.replace(target, failed)
-            os.replace(backup, target)
-            replaced = False
-            failed.unlink(missing_ok=True)
-            raise UpdateError(
-                "The new build exited during startup. The previous version was restored."
-            )
-        backup.unlink(missing_ok=True)
-        staged.unlink(missing_ok=True)
-        return 0
-    except Exception as exc:
-        temporary.unlink(missing_ok=True)
-        if replaced and backup.exists():
-            try:
-                if target.exists():
-                    os.replace(target, failed)
-                    failed.unlink(missing_ok=True)
-                os.replace(backup, target)
-                replaced = False
-            except OSError:
-                pass
-        _show_update_message(
-            f"Fishing Macro could not finish the update.\n\n{exc}\n\n"
-            "The previous version has been kept or restored when possible.",
-            error=True,
+    script_path = staged.with_name("apply-update.ps1")
+    script = _build_powershell_update_script(
+        staged, target, parent_pid, expected_sha256)
+    try:
+        script_path.write_text(script, encoding="utf-8-sig")
+        subprocess.Popen(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-WindowStyle", "Hidden",
+                "-File", str(script_path),
+            ],
+            cwd=str(target.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if target.is_file():
-            try:
-                subprocess.Popen([str(target)], cwd=str(target.parent))
-            except OSError:
-                pass
-        return 1
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f"Could not start the separate update helper: {exc}") from exc
+    return 0
