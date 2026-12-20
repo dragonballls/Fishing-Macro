@@ -126,7 +126,7 @@ class OllamaVisionInspectionTests(unittest.TestCase):
                 },
                 {
                     "frame_index": 0, "key": "bite marker",
-                    "bbox_2d": [480, 350, 520, 410],
+                    "bbox_2d": [480, 160, 520, 210],
                 },
                 {
                     "frame_index": 0, "key": "cast_meter",
@@ -209,7 +209,7 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         result = {
             "regions": [{
                 "key": "reel bar",
-                "bounds": [100, 400, 900, 550],
+                "bbox_2d": [100, 100, 700, 200],
             }],
         }
         with patch("urllib.request.urlopen",
@@ -218,8 +218,8 @@ class OllamaVisionInspectionTests(unittest.TestCase):
                 [("FISHING", self.make_samples()[0][1])], "qwen2.5vl:3b")
         self.assertEqual(len(report.regions), 1)
         self.assertEqual(report.regions[0].key, "reel_bar")
-        self.assertAlmostEqual(report.regions[0].bounds[0], .1, places=3)
-        self.assertAlmostEqual(report.regions[0].bounds[2], .9, places=3)
+        self.assertAlmostEqual(report.regions[0].bounds[0], 100 / 768, places=3)
+        self.assertAlmostEqual(report.regions[0].bounds[2], 700 / 768, places=3)
         self.assertGreaterEqual(report.regions[0].confidence, .40)
 
     def test_ignores_unhashable_model_keys_and_states(self):
