@@ -731,7 +731,7 @@ def inspect_game_screenshots(
         summary = _clean_model_text(parsed.get("summary"), "", 180)
         if summary:
             summaries.append(f"{stage}: {summary}")
-        instruction = _clean_model_text(parsed.get("next_instruction"), "", 180)
+        instruction = _clean_model_text(parsed.get("next_instruction"), "", 260)
         if instruction:
             instructions.append(instruction)
 
