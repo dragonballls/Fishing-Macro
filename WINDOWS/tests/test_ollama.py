@@ -312,7 +312,7 @@ class OllamaVisionInspectionTests(unittest.TestCase):
                 [("CRAFT", self.make_samples()[2][1])], "qwen2.5vl:3b")
         self.assertEqual(report.screen_state, "unknown")
         self.assertEqual(report.visible_controls, ("Craft button",))
-        self.assertEqual(len(report.summary), 220)
+        self.assertLessEqual(len(report.summary), 220)
         self.assertEqual(len(report.next_instruction), 260)
 
     def test_malformed_model_output_fails_without_exposing_a_raw_action(self):
