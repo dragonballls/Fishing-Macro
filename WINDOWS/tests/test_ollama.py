@@ -113,14 +113,10 @@ class OllamaVisionInspectionTests(unittest.TestCase):
             ("CRAFT", frame.copy()),
         ]
 
-    def test_multiframe_request_returns_stage_matched_regions(self):
-        result = {
-            "screen_states": [
-                {"frame_index": 0, "state": "reel_minigame"},
-                {"frame_index": 1, "state": "npc_menu"},
-                {"frame_index": 2, "state": "craft_window"},
-            ],
-            "visible_controls": ["reel bar", "bite marker", "Fisherman menu", "Craft button"],
+    def test_stage_specific_requests_accept_normalized_qwen_and_pixel_boxes(self):
+        fishing = {
+            "screen_states": [{"frame_index": 0, "state": "reel_minigame"}],
+            "visible_controls": ["reel bar", "bite marker"],
             "regions": [
                 {
                     "frame_index": 0, "key": "reel_bar",
@@ -129,65 +125,102 @@ class OllamaVisionInspectionTests(unittest.TestCase):
                     "evidence": "full horizontal reel rail with progress strip below",
                 },
                 {
-                    "frame_index": 0, "key": "bite_marker",
-                    "bounds": [0.48, 0.35, 0.52, 0.41],
-                    "confidence": 0.91,
-                    "evidence": "small pink exclamation above the avatar",
+                    "frame_index": 0, "key": "bite marker",
+                    "bbox_2d": [480, 350, 520, 410],
                 },
                 {
-                    "frame_index": 1, "key": "fisherman_menu",
-                    "bounds": [0.66, 0.40, 0.84, 0.72],
-                    "confidence": 0.92,
-                    "evidence": "stack of four Fisherman action choice rows",
-                },
-                {
-                    "frame_index": 2, "key": "craft_button",
-                    "bounds": [0.41, 0.68, 0.60, 0.73],
-                    "confidence": 0.96,
-                    "evidence": "yellow Craft confirmation button inside panel",
-                },
-                {
-                    # Correct key but wrong stage: never use an NPC screenshot
-                    # to calibrate the fishing meter.
-                    "frame_index": 1, "key": "cast_meter",
-                    "bounds": [0.49, 0.20, 0.51, 0.40],
-                    "confidence": 0.99,
-                    "evidence": "vertical green bar",
+                    "frame_index": 0, "key": "cast_meter",
+                    "pixel_bounds": [470, 100, 500, 400],
                 },
             ],
-            "summary": "The three screenshots show the fishing UI, NPC menu, and Craft.",
-            "next_instruction": "Review the outlined proposals and save the ones that fit.",
+            "summary": "Fishing targets are visible.",
         }
-        with patch("urllib.request.urlopen",
-                   return_value=self.make_response(json.dumps(result))) as opened:
+        fisherman = {
+            "screen_states": [{"frame_index": 0, "state": "npc_menu"}],
+            "visible_controls": ["Fisherman menu"],
+            "regions": [
+                {
+                    "frame_index": 0, "key": "fisherman_menu",
+                    "bounds": [660, 400, 840, 720],
+                    "coordinate_space": "qwen_1000",
+                    "confidence": 0.92,
+                },
+            ],
+            "summary": "The Fisherman choice rows are visible.",
+        }
+        craft = {
+            "screen_states": [{"frame_index": 0, "state": "craft_window"}],
+            "visible_controls": ["Craft button"],
+            "regions": [
+                {
+                    "frame_index": 0, "key": "craft_button",
+                    "pixel_bounds": [393, 367, 576, 394],
+                    "confidence": 0.96,
+                },
+            ],
+            "summary": "The yellow Craft action is visible.",
+        }
+        responses = [
+            self.make_response(json.dumps(fishing)),
+            self.make_response(json.dumps(fisherman)),
+            self.make_response(json.dumps(craft)),
+        ]
+        with patch("urllib.request.urlopen", side_effect=responses) as opened:
             report = inspect_game_screenshots(
                 self.make_samples(), "qwen2.5vl:3b", timeout=42.0)
-        request = opened.call_args.args[0]
-        self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
-        self.assertEqual(request.get_method(), "POST")
-        body = json.loads(request.data.decode("utf-8"))
-        self.assertEqual(body["model"], "qwen2.5vl:3b")
-        self.assertEqual(body["keep_alive"], 0)
-        self.assertEqual(body["format"], "json")
-        self.assertEqual(body["options"]["num_ctx"], 4096)
-        self.assertEqual(body["options"]["temperature"], 0.0)
-        self.assertEqual(len(body["messages"][0]["images"]), 3)
-        self.assertIn("image 0 = FISHING", body["messages"][0]["content"])
-        self.assertIn("normalized", body["messages"][0]["content"])
-        self.assertEqual(opened.call_args.kwargs["timeout"], 42.0)
+
+        self.assertEqual(opened.call_count, 3)
+        request_bodies = [
+            json.loads(call.args[0].data.decode("utf-8"))
+            for call in opened.call_args_list
+        ]
+        self.assertEqual(
+            [body["messages"][0]["content"].split("stage: ", 1)[-1][:7]
+             for body in request_bodies],
+            ["FISHING", "FISHERMAN", "CRAFT"],
+        )
+        self.assertTrue(all(len(body["messages"][0]["images"]) == 1
+                            for body in request_bodies))
+        self.assertEqual([body["keep_alive"] for body in request_bodies],
+                         ["5m", "5m", 0])
+        self.assertEqual(request_bodies[-1]["format"], "json")
+        self.assertEqual(request_bodies[-1]["options"]["num_ctx"], 4096)
+        self.assertEqual(request_bodies[-1]["options"]["temperature"], 0.0)
+        self.assertTrue(all(call.kwargs["timeout"] == 42.0
+                            for call in opened.call_args_list))
+
         self.assertEqual(report.screen_state, "reel_minigame")
         self.assertEqual(report.frame_states, (
             (0, "reel_minigame"), (1, "npc_menu"), (2, "craft_window")))
         self.assertEqual(
             {region.key for region in report.regions},
-            {"reel_bar", "bite_marker", "fisherman_menu", "craft_button"},
+            {"reel_bar", "bite_marker", "cast_meter", "fisherman_menu", "craft_button"},
         )
-        self.assertNotIn("cast_meter", {region.key for region in report.regions})
         self.assertTrue(all(0 <= value <= 1
                             for region in report.regions
                             for value in region.bounds))
         self.assertIn("reel bar", report.visible_controls)
         self.assertIn("Craft button", report.visible_controls)
+        self.assertIn("5 screenshot(s)", report.diagnostics)
+        self.assertIn("5 accepted box(es)", report.diagnostics)
+        self.assertEqual(report.request_count, 3)
+
+    def test_missing_index_confidence_and_evidence_do_not_silently_drop_good_boxes(self):
+        result = {
+            "regions": [{
+                "key": "reel bar",
+                "bounds": [100, 400, 900, 550],
+            }],
+        }
+        with patch("urllib.request.urlopen",
+                   return_value=self.make_response(json.dumps(result))):
+            report = inspect_game_screenshots(
+                [("FISHING", self.make_samples()[0][1])], "qwen2.5vl:3b")
+        self.assertEqual(len(report.regions), 1)
+        self.assertEqual(report.regions[0].key, "reel_bar")
+        self.assertAlmostEqual(report.regions[0].bounds[0], .1, places=3)
+        self.assertAlmostEqual(report.regions[0].bounds[2], .9, places=3)
+        self.assertGreaterEqual(report.regions[0].confidence, .40)
 
     def test_ignores_unhashable_model_keys_and_states(self):
         result = {
@@ -300,7 +333,7 @@ class OllamaVisionInspectionTests(unittest.TestCase):
     def test_bad_sample_count_and_stage_are_rejected_before_request(self):
         frame = self.make_samples()[0][1]
         with patch("urllib.request.urlopen") as opened:
-            with self.assertRaisesRegex(OllamaError, "between one and eight"):
+            with self.assertRaisesRegex(OllamaError, "between one and twelve"):
                 inspect_game_screenshots([], "qwen2.5vl:3b")
             with self.assertRaisesRegex(OllamaError, "unknown stage"):
                 inspect_game_screenshots([("OTHER", frame)], "qwen2.5vl:3b")
