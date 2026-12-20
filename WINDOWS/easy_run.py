@@ -1255,7 +1255,7 @@ class Calibrator(ctk.CTkToplevel):
             context,
             text=("AUTO GUIDE · 0–30s: fish normally (cast, bite, reel). "
                   "30–45s: open Fisherman. 45–60s: show Craft if used. "
-                  "Ollama reviews 6 stage-labelled snapshots for missing search boxes. "
+                  "Ollama reviews up to 10 stage-labelled snapshots for missing search boxes. "
                   "Review the selected outline and press Save; no game input is sent."),
             text_color=MUTED, anchor="w", justify="left", wraplength=720,
             font=ctk.CTkFont(size=10))
@@ -2082,6 +2082,7 @@ class Calibrator(ctk.CTkToplevel):
                     f"Local vision inspected {len(self._auto_ai_frames)} captured screens. "
                     f"Visible: {controls}. It did not return a safe, stage-matched region box. "
                     f"{report.summary} Next: {report.next_instruction} "
+                    f"Diagnostics: {report.diagnostics} "
                     "No calibration was changed. Keep the relevant control visible during "
                     "its labelled stage and try again, or adjust it manually."
                 )
@@ -2108,7 +2109,8 @@ class Calibrator(ctk.CTkToplevel):
         try:
             self.ollama_status.configure(
                 text=(base + (
-                    f" · AI located {len(report.regions)} candidate boxes"
+                    (f" · AI located {len(report.regions)} candidate boxes · "
+                     f"{report.diagnostics}")
                     if report is not None else
                     " · AI region check unavailable"
                 )))
@@ -2149,7 +2151,7 @@ class Calibrator(ctk.CTkToplevel):
 
         self._set_interaction(
             "Guided capture started. Follow the 3 stages: fish, open Fisherman, "
-            "then show Craft if you use it. Six representative screenshots will be "
+            "then show Craft if you use it. Up to ten representative screenshots will be "
             "checked locally; no game input will be sent.",
             ACCENT)
         try:
@@ -2167,12 +2169,16 @@ class Calibrator(ctk.CTkToplevel):
             screen = None
             ai_frames: list[tuple[str, object]] = []
             sample_plan = (
-                (5.0, "FISHING"),
-                (22.0, "FISHING"),
-                (33.0, "FISHERMAN"),
+                (4.0, "FISHING"),
+                (12.0, "FISHING"),
+                (20.0, "FISHING"),
+                (28.0, "FISHING"),
+                (32.0, "FISHERMAN"),
+                (37.0, "FISHERMAN"),
                 (43.0, "FISHERMAN"),
-                (48.0, "CRAFT"),
-                (56.0, "CRAFT"),
+                (47.0, "CRAFT"),
+                (52.0, "CRAFT"),
+                (58.0, "CRAFT"),
             )
             sample_index = 0
             last_frame_size = None
@@ -2191,6 +2197,9 @@ class Calibrator(ctk.CTkToplevel):
                 window, found = find_game_window(cfg_snapshot.window_title, screen)
                 if not found:
                     raise RuntimeError("Roblox client window was lost before capture.")
+                # Start the 60-second stage clock only after Roblox has been found
+                # and focused; editor startup time must not consume capture windows.
+                self._auto_started_at = time.perf_counter()
                 session = AutoCalibrationSession(cfg_snapshot, cfg_snapshot.ui_layout)
                 deadline = time.perf_counter() + duration
                 last_window_check = time.perf_counter()
@@ -2222,7 +2231,8 @@ class Calibrator(ctk.CTkToplevel):
                            and elapsed >= sample_plan[sample_index][0]):
                         _sample_time, expected_stage = sample_plan[sample_index]
                         current_stage, _instruction = auto_calibration_stage(elapsed)
-                        if current_stage == expected_stage:
+                        if (current_stage == expected_stage
+                                and 0.0 <= elapsed - _sample_time <= 3.0):
                             ai_frames.append((expected_stage, frame.copy()))
                         sample_index += 1
 
