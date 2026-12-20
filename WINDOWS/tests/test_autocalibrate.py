@@ -96,8 +96,9 @@ class AIAutoCalibrationProposalTests(unittest.TestCase):
             delta=.001)
         self.assertGreaterEqual(
             updates["detection.meter_right"] - updates["detection.meter_left"], .56)
-        self.assertGreaterEqual(
-            updates["detection.meter_bottom"] - updates["detection.meter_top"], .50)
+        self.assertAlmostEqual(
+            updates["detection.meter_bottom"] - updates["detection.meter_top"], .50,
+            delta=.001)
         self.assertAlmostEqual(updates["shop.craft_button"][0], .505, places=3)
         self.assertAlmostEqual(updates["shop.craft_button"][1], .705, places=3)
 
