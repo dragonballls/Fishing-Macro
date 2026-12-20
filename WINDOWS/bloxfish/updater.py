@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -426,7 +425,7 @@ def apply_staged_update(
     """Launch a separate PowerShell process to replace and restart the Windows EXE."""
     staged = Path(staged_path).expanduser().resolve()
     target = Path(target_path).expanduser().resolve()
-    if os.name != "nt":
+    if sys.platform != "win32":
         raise UpdateError("The automatic updater requires Windows.")
     if not staged.is_file() or staged.suffix.casefold() != ".exe":
         raise UpdateError("The staged update executable is missing or invalid.")
