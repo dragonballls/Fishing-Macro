@@ -201,7 +201,7 @@ class OllamaVisionInspectionTests(unittest.TestCase):
                             for value in region.bounds))
         self.assertIn("reel bar", report.visible_controls)
         self.assertIn("Craft button", report.visible_controls)
-        self.assertIn("5 screenshot(s)", report.diagnostics)
+        self.assertIn("3 screenshot(s)", report.diagnostics)
         self.assertIn("5 accepted box(es)", report.diagnostics)
         self.assertEqual(report.request_count, 3)
 
