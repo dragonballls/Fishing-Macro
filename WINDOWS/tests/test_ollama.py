@@ -169,6 +169,8 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         self.assertEqual(body["model"], "qwen2.5vl:3b")
         self.assertEqual(body["keep_alive"], 0)
         self.assertEqual(body["format"], "json")
+        self.assertEqual(body["options"]["num_ctx"], 4096)
+        self.assertEqual(body["options"]["temperature"], 0.0)
         self.assertEqual(len(body["messages"][0]["images"]), 3)
         self.assertIn("image 0 = FISHING", body["messages"][0]["content"])
         self.assertIn("normalized", body["messages"][0]["content"])
