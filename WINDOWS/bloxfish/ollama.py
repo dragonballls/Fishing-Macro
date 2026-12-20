@@ -431,6 +431,76 @@ def _decode_region_response(text: str) -> dict[str, Any]:
     return payload
 
 
+def _load_reference_images(stage: str, layout: str = "new",
+                           max_dimension: int = 448) -> tuple[dict[str, Any], ...]:
+    """Load bundled calibration examples as appearance-only vision references."""
+    stage = str(stage).strip().upper()
+    layout = "legacy" if str(layout).strip().casefold() == "legacy" else "new"
+    files = {
+        "FISHING": (
+            ("reel_bar", "bar_search.png"),
+            ("bite_marker", "bite.png"),
+            ("cast_meter", "meter.png"),
+        ),
+        "FISHERMAN": (
+            ("fisherman_menu",
+             "legacy/menu.png" if layout == "legacy" else "menu.png"),
+        ),
+        "CRAFT": (("craft_button", "craft_btn.png"),),
+    }.get(stage, ())
+    if not files:
+        return ()
+
+    configured_root = os.environ.get("BLOXFISH_GUI_ASSETS", "").strip()
+    assets_root = (
+        Path(configured_root).expanduser()
+        if configured_root else
+        Path(__file__).resolve().parents[1] / "assets" / "gui"
+    )
+    reference_root = assets_root / "calib"
+    try:
+        import cv2
+    except Exception:
+        return ()
+
+    references: list[dict[str, Any]] = []
+    for key, filename in files:
+        path = reference_root / filename
+        try:
+            frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if frame is None or frame.ndim != 3 or frame.size == 0:
+                continue
+            height, width = frame.shape[:2]
+            if width < 40 or height < 40:
+                continue
+            longest = max(width, height)
+            if longest > max_dimension:
+                scale = max_dimension / float(longest)
+                frame = cv2.resize(
+                    frame,
+                    (max(1, int(round(width * scale))),
+                     max(1, int(round(height * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            ref_height, ref_width = frame.shape[:2]
+            ok, encoded = cv2.imencode(
+                ".jpg", frame,
+                [int(cv2.IMWRITE_JPEG_QUALITY), 82],
+            )
+            if not ok:
+                continue
+            references.append({
+                "key": key,
+                "filename": filename,
+                "image": base64.b64encode(encoded.tobytes()).decode("ascii"),
+                "size": (ref_width, ref_height),
+            })
+        except Exception:
+            # A missing optional guide picture must never disable live analysis.
+            continue
+    return tuple(references)
+
+
 def _parse_region_proposals(
     payload: dict[str, Any],
     stages: tuple[str, ...],
@@ -466,9 +536,13 @@ def _parse_region_proposals(
 
         raw_index = item.get("frame_index", item.get("image_index"))
         if raw_index is None:
-            # Stage-specific prompts make an omitted index unambiguous enough:
-            # the same static UI region is attached to each image in this stage.
-            local_indices = tuple(range(len(stages)))
+            # If a model omits its frame index, apply the proposal only to live
+            # screenshots. Reference images have original_indices=None and are
+            # never calibration targets.
+            local_indices = tuple(
+                index for index, original in enumerate(original_indices)
+                if original is not None
+            )
         elif type(raw_index) is int and 0 <= raw_index < len(stages):
             local_indices = (raw_index,)
         else:
@@ -505,8 +579,12 @@ def _parse_region_proposals(
                 continue
             evidence = _clean_model_text(
                 item.get("evidence"), "visual proposal from local vision model", 160)
+            original_index = original_indices[local_index]
+            if original_index is None:
+                reject("reference image coordinates are not calibration targets")
+                continue
             proposal = OllamaRegionProposal(
-                frame_index=original_indices[local_index],
+                frame_index=original_index,
                 stage=stages[local_index],
                 key=key,
                 bounds=bounds,
@@ -535,6 +613,7 @@ def inspect_game_screenshots(
     model: str,
     *,
     timeout: float = 120.0,
+    layout: str = "new",
 ) -> OllamaVisionReport:
     """Inspect screenshots in separate stage-specific local vision requests.
 
@@ -629,39 +708,60 @@ def inspect_game_screenshots(
     total_raw = 0
 
     for group_number, (stage, group) in enumerate(groups):
-        image_guide = "; ".join(
-            f"image {local_index} is {item['size'][0]}x{item['size'][1]} pixels, "
-            f"a {stage} screenshot"
-            for local_index, item in enumerate(group)
+        references = _load_reference_images(stage, layout)
+        reference_count = len(references)
+        reference_guide = "; ".join(
+            f"reference image {index} is the appearance example for {item['key']}"
+            for index, item in enumerate(references)
+        )
+        live_guide = "; ".join(
+            f"live image index {index} is {item['size'][0]}x{item['size'][1]} pixels"
+            for index, item in enumerate(group)
         )
         prompt = (
             "You are locating visible interface regions in Blox Fruits Roblox screenshots "
-            "for a read-only calibration tool. All images in this request show the same "
-            f"stage: {stage}. {image_guide}. {stage_targets[stage]} "
-            "For every image, independently inspect it; the target may appear in only "
-            "some images. Return one JSON object with a regions array, optional "
-            "screen_states, optional visible_controls, summary, and next_instruction. "
-            "Each region object should contain frame_index (zero-based image number), "
-            "key (one exact key from the stage target names), and bbox_2d. "
-            "IMPORTANT: for Qwen2.5-VL, bbox_2d MUST be absolute pixel coordinates "
-            "[x1, y1, x2, y2] relative to the displayed image dimensions stated above. "
-            "For example, if the image is 768x432, x values must be 0..768 and y "
-            "values 0..432. Do NOT use a 0..1000 grid for bbox_2d. Alternatively, "
-            "you may use bounds=[left,top,right,bottom] normalized to 0..1. "
-            "Only use a 0..1000 grid when bounds also explicitly sets "
-            "coordinate_space='qwen_1000'. Coordinates must be left/top then right/bottom. "
-            "Confidence is optional; if provided use 0 to 1. Evidence is optional. "
-            "Do not invent a target when it is absent or obscured. Never include the "
-            "whole screen as a box. Never output click coordinates, key presses, or "
-            "game actions. Return JSON only."
+            "for a read-only calibration tool. All LIVE images show the same stage: "
+            f"{stage}. The PREVIOUS user message contains {reference_count} reference "
+            f"images only: {reference_guide or 'none available'}. The CURRENT user message "
+            f"contains the live Roblox screenshots: {live_guide}. {stage_targets[stage]} "
+            "Reference images teach visual identity only. They may show a different "
+            "screen size or an outline; ignore their positions, sizes, and overlays. "
+            "NEVER return coordinates for a reference image or copy its box. Inspect only "
+            "the live screenshots in the CURRENT user message. For frame_index use the "
+            "zero-based index among the LIVE screenshots in that current message only; "
+            "do not count the reference images from the previous message. "
+            "Return one JSON object with a regions array, optional screen_states, "
+            "optional visible_controls, summary, and next_instruction. Each region object "
+            "should contain frame_index, key (one exact key from the stage target names), "
+            "and bbox_2d. IMPORTANT: for Qwen2.5-VL, bbox_2d MUST be absolute pixel "
+            "coordinates [x1, y1, x2, y2] relative to the displayed live image dimensions "
+            "stated above. Do NOT use a 0..1000 grid for bbox_2d. Alternatively, use "
+            "bounds=[left,top,right,bottom] normalized to 0..1. Only use a 0..1000 grid "
+            "when bounds also explicitly sets coordinate_space='qwen_1000'. Coordinates "
+            "must be left/top then right/bottom. Confidence and evidence are optional. "
+            "Do not invent a target when absent or obscured. Never output click coordinates, "
+            "key presses, or game actions. Return JSON only."
         )
+        messages = []
+        if references:
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Visual calibration references for the next screenshot inspection. "
+                    "These are appearance-only examples. Learn only how the named Blox Fruits "
+                    "controls look; do not measure or report coordinates from them. "
+                    + reference_guide
+                ),
+                "images": [item["image"] for item in references],
+            })
+        messages.append({
+            "role": "user",
+            "content": prompt,
+            "images": [item["image"] for item in group],
+        })
         body = {
             "model": model,
-            "messages": [{
-                "role": "user",
-                "content": prompt,
-                "images": [item["image"] for item in group],
-            }],
+            "messages": messages,
             "stream": False,
             "format": "json",
             # Keep the 3B vision model resident across the three short stage
@@ -706,7 +806,9 @@ def inspect_game_screenshots(
         proposals, parse_detail, raw_count = _parse_region_proposals(
             parsed, local_stages, local_sizes, local_indices)
         total_raw += raw_count
-        diagnostics.append(f"{stage}: {parse_detail}")
+        diagnostics.append(
+            f"{stage}: {reference_count} appearance reference(s); {parse_detail}"
+        )
         for proposal in proposals:
             identity = (proposal.frame_index, proposal.key)
             prior = all_regions.get(identity)

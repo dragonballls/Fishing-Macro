@@ -113,7 +113,7 @@ class OllamaVisionInspectionTests(unittest.TestCase):
             ("CRAFT", frame.copy()),
         ]
 
-    def test_stage_specific_requests_accept_normalized_qwen_and_pixel_boxes(self):
+    def test_stage_specific_requests_use_bundled_references_separately_from_live_frames(self):
         fishing = {
             "screen_states": [{"frame_index": 0, "state": "reel_minigame"}],
             "visible_controls": ["reel bar", "bite marker"],
@@ -138,26 +138,21 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         fisherman = {
             "screen_states": [{"frame_index": 0, "state": "npc_menu"}],
             "visible_controls": ["Fisherman menu"],
-            "regions": [
-                {
-                    "frame_index": 0, "key": "fisherman_menu",
-                    "bounds": [660, 400, 840, 720],
-                    "coordinate_space": "qwen_1000",
-                    "confidence": 0.92,
-                },
-            ],
+            "regions": [{
+                "frame_index": 0, "key": "fisherman_menu",
+                "bounds": [0.66, 0.40, 0.84, 0.72],
+                "confidence": 0.92,
+            }],
             "summary": "The Fisherman choice rows are visible.",
         }
         craft = {
             "screen_states": [{"frame_index": 0, "state": "craft_window"}],
             "visible_controls": ["Craft button"],
-            "regions": [
-                {
-                    "frame_index": 0, "key": "craft_button",
-                    "pixel_bounds": [393, 367, 576, 394],
-                    "confidence": 0.96,
-                },
-            ],
+            "regions": [{
+                "frame_index": 0, "key": "craft_button",
+                "pixel_bounds": [393, 367, 576, 394],
+                "confidence": 0.96,
+            }],
             "summary": "The yellow Craft action is visible.",
         }
         responses = [
@@ -167,20 +162,30 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         ]
         with patch("urllib.request.urlopen", side_effect=responses) as opened:
             report = inspect_game_screenshots(
-                self.make_samples(), "qwen2.5vl:3b", timeout=42.0)
+                self.make_samples(), "qwen2.5vl:3b", timeout=42.0, layout="new")
 
         self.assertEqual(opened.call_count, 3)
         request_bodies = [
             json.loads(call.args[0].data.decode("utf-8"))
             for call in opened.call_args_list
         ]
+        self.assertEqual(
+            [len(body["messages"][0]["images"]) for body in request_bodies],
+            [3, 1, 1],
+        )
+        self.assertEqual(
+            [len(body["messages"][1]["images"]) for body in request_bodies],
+            [1, 1, 1],
+        )
         for stage, body in zip(("FISHING", "FISHERMAN", "CRAFT"), request_bodies):
-            self.assertIn(
-                f"same stage: {stage}.",
-                body["messages"][0]["content"],
-            )
-        self.assertTrue(all(len(body["messages"][0]["images"]) == 1
-                            for body in request_bodies))
+            reference_message, live_message = body["messages"]
+            self.assertIn("appearance-only", reference_message["content"])
+            self.assertIn(f"same stage: {stage}.", live_message["content"])
+            self.assertIn("live Roblox screenshots:", live_message["content"])
+            self.assertIn("live screenshots in the CURRENT user message",
+                          live_message["content"])
+            self.assertIn("zero-based index among the LIVE screenshots",
+                          live_message["content"])
         self.assertEqual([body["keep_alive"] for body in request_bodies],
                          ["5m", "5m", 0])
         self.assertEqual(request_bodies[-1]["format"], "json")
@@ -202,8 +207,29 @@ class OllamaVisionInspectionTests(unittest.TestCase):
         self.assertIn("reel bar", report.visible_controls)
         self.assertIn("Craft button", report.visible_controls)
         self.assertIn("3 screenshot(s)", report.diagnostics)
-        self.assertIn("5 accepted box(es)", report.diagnostics)
+        self.assertIn("3 appearance reference(s)", report.diagnostics)
         self.assertEqual(report.request_count, 3)
+
+    def test_reference_loader_selects_layout_and_skips_missing_images(self):
+        sample = np.zeros((120, 240, 3), dtype=np.uint8)
+        with patch("cv2.imread", return_value=sample) as read:
+            fishing_refs = ollama._load_reference_images("FISHING", "new")
+        self.assertEqual(
+            tuple(item["key"] for item in fishing_refs),
+            ("reel_bar", "bite_marker", "cast_meter"),
+        )
+        self.assertTrue(all(item["image"] for item in fishing_refs))
+        self.assertTrue(all(max(item["size"]) <= 448 for item in fishing_refs))
+
+        with patch("cv2.imread", return_value=sample) as read:
+            legacy_refs = ollama._load_reference_images("FISHERMAN", "legacy")
+        self.assertEqual(len(legacy_refs), 1)
+        self.assertEqual(legacy_refs[0]["filename"], "legacy/menu.png")
+
+        with patch("cv2.imread", return_value=None):
+            self.assertEqual(ollama._load_reference_images("FISHING"), ())
+
+    
 
     def test_missing_index_confidence_and_evidence_do_not_silently_drop_good_boxes(self):
         result = [{

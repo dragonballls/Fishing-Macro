@@ -1922,7 +1922,8 @@ class Calibrator(ctk.CTkToplevel):
         def diagnose() -> None:
             try:
                 self._ollama_ai_report = inspect_game_screenshots(
-                    frame_copies, status.vision_model)
+                    frame_copies, status.vision_model,
+                    layout=getattr(self.cfg, "ui_layout", "new"))
             except Exception as exc:  # model failures never invalidate CV results
                 self._ollama_ai_error = f"{type(exc).__name__}: {exc}"
             finally:

@@ -1,6 +1,6 @@
 # Fishing Macro
 
-**Version 1.8.3.9** adds local AI-assisted region proposals to guided calibration, automatic region selection, and a reliable screenshot fallback.
+**Version 1.8.3.10** adds local AI-assisted region proposals to guided calibration, automatic region selection, and a reliable screenshot fallback.
 It retains the verified Windows EXE updater; existing settings and calibration files remain compatible.
 
 The macro can recover when it detects only part of the reel bar.
@@ -133,9 +133,13 @@ local screenshot inspection, while qwen3 text models are not used as vision mode
 During guided calibration the app retains up to ten stage-labelled Roblox screenshots:
 four fishing, three Fisherman, and three Craft. The stage clock begins after Roblox
 has been focused, so app startup time does not consume capture windows. Local vision
-analyzes each stage separately to reduce ambiguity. It accepts normalized, Qwen2.5-VL absolute pixel, and explicitly marked 0–1000 coordinates, and reports why candidate boxes
-were rejected. OpenCV results still take priority; AI proposals remain review-only
-until the user confirms them in the calibration editor.
+analyzes each stage separately to reduce ambiguity. It also receives bundled control-reference
+images as appearance-only examples for the reel bar, bite marker, cast meter, Fisherman menu,
+and Craft button. Coordinates are measured only from live Roblox screenshots. The Fisherman
+reference follows the selected New or Legacy layout. It accepts normalized, Qwen2.5-VL
+absolute pixel, and explicitly marked 0–1000 coordinates, and reports why candidate boxes
+were rejected. Missing reference files do not block live analysis. OpenCV results still take
+priority; AI proposals remain review-only until the user confirms them in the calibration editor.
 You must inspect the outline and press Save calibration; no click points, game
 inputs, or hidden actions are generated. Screenshots stay on your PC.
 The app never downloads a model or needs an API key. Without a local vision model,
