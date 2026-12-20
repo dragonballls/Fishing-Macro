@@ -1252,8 +1252,9 @@ class Calibrator(ctk.CTkToplevel):
         self.auto_help = ctk.CTkLabel(
             context,
             text=("AUTO GUIDE · 0–30s: fish normally (cast, bite, reel). "
-                  "30–45s: open Fisherman. 45–60s: open Craft if needed. "
-                  "The macro never clicks or types; review results and press Save."),
+                  "30–45s: open Fisherman. 45–60s: show Craft if used. "
+                  "Ollama reviews 7 stage-labelled snapshots for missing search boxes. "
+                  "Review the selected outline and press Save; no game input is sent."),
             text_color=MUTED, anchor="w", justify="left", wraplength=720,
             font=ctk.CTkFont(size=10))
         self.auto_help.pack(anchor="w", pady=(5, 0))
@@ -1893,7 +1894,7 @@ class Calibrator(ctk.CTkToplevel):
             pass
 
     def _start_local_ai_diagnosis(self, samples) -> bool:
-        """Ask local Qwen-VL to locate targets across the captured stage frames."""
+        """Ask the installed local vision model to locate targets across stage frames."""
         status = self._ollama_result
         if (status is None or not status.available or not status.vision_model
                 or not samples):
