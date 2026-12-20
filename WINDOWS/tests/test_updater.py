@@ -117,6 +117,13 @@ class ReleaseCheckTests(unittest.TestCase):
                 "FishingMacro.exe",
                 "v1.8.3.7",
             )
+        with self.assertRaises(UpdateError):
+            updater._official_asset_url(
+                f"https://github.com:444/{updater.REPOSITORY}/releases/download/"
+                "v1.8.3.7/FishingMacro.exe",
+                "FishingMacro.exe",
+                "v1.8.3.7",
+            )
 
 
 class VerifiedDownloadTests(unittest.TestCase):
@@ -213,6 +220,8 @@ class HelperTests(unittest.TestCase):
             self.assertIn("Get-FileHash", script)
             self.assertIn("WaitForExit(12000)", script)
             self.assertIn(".previous", script)
+            self.assertIn("$backupCreated = $false", script)
+            self.assertIn("An earlier update recovery copy already exists", script)
             self.assertIn("previous version was restored", script)
             self.assertIn("O''Brien", script)
             command = popen.call_args.args[0]
