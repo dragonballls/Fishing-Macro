@@ -13,6 +13,8 @@ from bloxfish.autocalibrate import (
     restore_after_observation,
     updates_from_ai_regions,
     ai_region_update_keys,
+    merge_ai_region_updates,
+    first_reviewable_region_key,
 )
 from bloxfish.capture import Rect
 from bloxfish.config import Config
@@ -122,6 +124,41 @@ class AIAutoCalibrationProposalTests(unittest.TestCase):
         self.assertGreaterEqual(updates["shop.craft_btn_left"], 0.0)
         self.assertLessEqual(updates["shop.craft_btn_right"], 1.0)
         self.assertLessEqual(updates["shop.craft_btn_bottom"], 1.0)
+
+    def test_opencv_proposals_override_ai_for_the_same_control(self):
+        ai_updates = {
+            "detection.bar_search_left": .12,
+            "detection.bar_search_top": .20,
+            "detection.bar_search_right": .88,
+            "detection.bar_search_bottom": .50,
+            "shop.menu_left": .60,
+            "shop.menu_top": .30,
+            "shop.menu_right": .90,
+            "shop.menu_bottom": .80,
+        }
+        cv_updates = {
+            "detection.bar_search_left": .25,
+            "detection.bar_search_top": .45,
+            "detection.bar_search_right": .75,
+            "detection.bar_search_bottom": .70,
+        }
+        merged = merge_ai_region_updates(ai_updates, cv_updates)
+        self.assertFalse(any(path.startswith("detection.bar_search_")
+                             for path in merged))
+        self.assertIn("shop.menu_left", merged)
+        self.assertEqual(first_reviewable_region_key(merged), "menu")
+
+    def test_review_selection_priority_prefers_primary_regions(self):
+        self.assertEqual(first_reviewable_region_key({
+            "shop.craft_button": (.5, .7),
+            "shop.menu_left": .6,
+            "detection.meter_left": .2,
+        }), "meter")
+        self.assertEqual(first_reviewable_region_key({
+            "detection.zone_track_left": .4,
+            "shop.craft_button": (.5, .7),
+        }), "zone_track")
+        self.assertIsNone(first_reviewable_region_key({}))
 
     def test_invalid_window_dimensions_return_no_ai_proposals(self):
         proposal = self.proposal("reel_bar", "FISHING", (.12, .42, .88, .56))
