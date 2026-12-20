@@ -400,8 +400,8 @@ def inspect_game_screenshots(
                 raise OllamaError("One of the captured game frames is too small.")
             # Keep visual UI legible while limiting RAM/context use on 4 GB GPUs.
             longest = max(width, height)
-            if longest > 960:
-                scale = 960.0 / longest
+            if longest > 768:
+                scale = 768.0 / longest
                 frame = cv2.resize(
                     frame,
                     (max(1, int(round(width * scale))),
@@ -462,7 +462,7 @@ def inspect_game_screenshots(
         "stream": False,
         "format": "json",
         "keep_alive": 0,
-        "options": {"temperature": 0.0, "num_predict": 850},
+        "options": {"temperature": 0.0, "num_predict": 850, "num_ctx": 4096},
     }
     request = urllib.request.Request(
         DEFAULT_OLLAMA_URL + "/api/chat",
