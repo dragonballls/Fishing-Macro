@@ -206,6 +206,7 @@ class HelperTests(unittest.TestCase):
             self.assertTrue(script_path.is_file())
             script = script_path.read_text(encoding="utf-8-sig")
             self.assertIn("WaitForExit(60000)", script)
+            self.assertIn("$originalProcessId", script)
             self.assertIn("Get-FileHash", script)
             self.assertIn("WaitForExit(12000)", script)
             self.assertIn(".previous", script)
