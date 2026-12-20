@@ -122,7 +122,7 @@ class GuideTests(unittest.TestCase):
         self.assertIn("qwen3:8b", self.content)
         self.assertIn("No model is downloaded", self.content)
         self.assertIn("Connect Ollama", self.content)
-        self.assertIn("six representative screens", self.content)
+        self.assertIn("up to ten representative screens", self.content)
         self.assertIn("normalized bounding boxes", self.content)
         self.assertIn("OpenCV results take priority", self.content)
         self.assertIn("cannot create click points", self.content)
