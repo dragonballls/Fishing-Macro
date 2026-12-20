@@ -1253,7 +1253,7 @@ class Calibrator(ctk.CTkToplevel):
             context,
             text=("AUTO GUIDE · 0–30s: fish normally (cast, bite, reel). "
                   "30–45s: open Fisherman. 45–60s: show Craft if used. "
-                  "Ollama reviews 7 stage-labelled snapshots for missing search boxes. "
+                  "Ollama reviews 6 stage-labelled snapshots for missing search boxes. "
                   "Review the selected outline and press Save; no game input is sent."),
             text_color=MUTED, anchor="w", justify="left", wraplength=720,
             font=ctk.CTkFont(size=10))
@@ -2166,7 +2166,7 @@ class Calibrator(ctk.CTkToplevel):
 
         self._set_interaction(
             "Guided capture started. Follow the 3 stages: fish, open Fisherman, "
-            "then show Craft if you use it. Seven representative screenshots will be "
+            "then show Craft if you use it. Six representative screenshots will be "
             "checked locally; no game input will be sent.",
             ACCENT)
         try:
@@ -2185,10 +2185,9 @@ class Calibrator(ctk.CTkToplevel):
             ai_frames: list[tuple[str, object]] = []
             sample_plan = (
                 (5.0, "FISHING"),
-                (15.0, "FISHING"),
-                (25.0, "FISHING"),
+                (22.0, "FISHING"),
                 (33.0, "FISHERMAN"),
-                (41.0, "FISHERMAN"),
+                (43.0, "FISHERMAN"),
                 (48.0, "CRAFT"),
                 (56.0, "CRAFT"),
             )
