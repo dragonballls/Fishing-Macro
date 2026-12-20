@@ -178,11 +178,11 @@ class VerifiedDownloadTests(unittest.TestCase):
             self.assertFalse(staged.exists())
 
     def test_rejects_redirects_to_non_github_hosts(self):
-        with self.assertRaises(UpdateError):
-            updater._read_url_bytes(
-                "https://github.com/example", 100,
-                timeout=1.0,
-            ) if False else updater._redirect_is_github("https://evil.example/file")
+        response = FakeResponse(b"not trusted", "https://evil.example/file")
+        with patch("urllib.request.urlopen", return_value=response):
+            with self.assertRaisesRegex(UpdateError, "outside GitHub"):
+                updater._read_url_bytes(
+                    "https://github.com/download", 100, timeout=1.0)
         self.assertFalse(updater._redirect_is_github("http://github.com/file"))
 
 
