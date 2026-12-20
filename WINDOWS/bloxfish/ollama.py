@@ -715,7 +715,7 @@ def inspect_game_screenshots(
             for index, item in enumerate(references)
         )
         live_guide = "; ".join(
-            f"live image {index} is {item['size'][0]}x{item['size'][1]} pixels"
+            f"live image index {index} is {item['size'][0]}x{item['size'][1]} pixels"
             for index, item in enumerate(group)
         )
         prompt = (
@@ -724,12 +724,12 @@ def inspect_game_screenshots(
             f"{stage}. The first {reference_count} attached images are reference examples "
             f"only: {reference_guide or 'none available'}. The remaining images are the "
             f"live Roblox screenshots: {live_guide}. {stage_targets[stage]} "
-            "Reference images teach the visual identity of a control only. They may show "
-            "a different screen size or an outline; ignore their positions, sizes, and "
-            "overlays. NEVER return coordinates for a reference image or copy its box. "
-            "Inspect only the live screenshots. For frame_index use the actual zero-based "
-            "index in the complete attached images array, including the reference images; "
-            f"the first live screenshot is frame_index {reference_count}. "
+            "Reference images teach visual identity only. They may show a different "
+            "screen size or an outline; ignore their positions, sizes, and overlays. "
+            "NEVER return coordinates for a reference image or copy its box. Inspect only "
+            "the live screenshots in the CURRENT user message. For frame_index use the "
+            "zero-based index among the LIVE screenshots in that current message only; "
+            "do not count the reference images from the previous message. "
             "Return one JSON object with a regions array, optional screen_states, "
             "optional visible_controls, summary, and next_instruction. Each region object "
             "should contain frame_index, key (one exact key from the stage target names), "
@@ -800,17 +800,11 @@ def inspect_game_screenshots(
             failures.append(f"{stage}: {exc}")
             continue
 
-        all_image_stages = tuple("REFERENCE" for _item in references) + tuple(
-            stage for _item in group
-        )
-        all_image_sizes = tuple(item["size"] for item in references) + tuple(
-            item["size"] for item in group
-        )
-        all_original_indices = tuple(None for _item in references) + tuple(
-            item["original_index"] for item in group
-        )
+        local_stages = tuple(stage for _item in group)
+        local_sizes = tuple(item["size"] for item in group)
+        local_indices = tuple(item["original_index"] for item in group)
         proposals, parse_detail, raw_count = _parse_region_proposals(
-            parsed, all_image_stages, all_image_sizes, all_original_indices)
+            parsed, local_stages, local_sizes, local_indices)
         total_raw += raw_count
         diagnostics.append(
             f"{stage}: {reference_count} appearance reference(s); {parse_detail}"
@@ -828,12 +822,9 @@ def inspect_game_screenshots(
                     continue
                 local_index = item.get("frame_index", item.get("image_index"))
                 state_value = item.get("state")
-                if (type(local_index) is int
-                        and reference_count <= local_index < reference_count + len(group)
+                if (type(local_index) is int and 0 <= local_index < len(group)
                         and isinstance(state_value, str) and state_value in _SCREEN_STATES):
-                    original_index = all_original_indices[local_index]
-                    if original_index is not None:
-                        all_states.append((original_index, state_value))
+                    all_states.append((local_indices[local_index], state_value))
         visible = parsed.get("visible_controls", [])
         if isinstance(visible, list):
             for name in _VISIBLE_CONTROLS:
