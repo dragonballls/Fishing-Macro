@@ -98,6 +98,8 @@ from bloxfish.autocalibrate import (  # noqa: E402
     restore_after_observation,
     updates_from_ai_regions,
     ai_region_update_keys,
+    merge_ai_region_updates,
+    first_reviewable_region_key,
 )
 from bloxfish.ollama import connect_local_ollama, inspect_game_screenshots  # noqa: E402
 from bloxfish.updater import (  # noqa: E402
@@ -1962,29 +1964,8 @@ class Calibrator(ctk.CTkToplevel):
                 ai_updates = {}
 
             # Deterministic OpenCV geometry always wins when it detected the
-            # same control. AI fills only controls that the existing detector missed.
-            cv_groups = {
-                "bar_search": "detection.bar_search_left",
-                "bite": "detection.bite_left",
-                "meter": "detection.meter_left",
-                "menu": "shop.menu_left",
-                "craft_btn": "shop.craft_btn_left",
-            }
-            for key, sentinel in cv_groups.items():
-                if sentinel in cv_updates:
-                    prefix = {
-                        "bar_search": "detection.bar_search_",
-                        "bite": "detection.bite_",
-                        "meter": "detection.meter_",
-                        "menu": "shop.menu_",
-                        "craft_btn": "shop.craft_btn_",
-                    }[key]
-                    ai_updates = {
-                        path: value for path, value in ai_updates.items()
-                        if not path.startswith(prefix)
-                    }
-                    if key == "craft_btn":
-                        ai_updates.pop("shop.craft_button", None)
+            # same control. AI only fills boxes that OpenCV did not propose.
+            ai_updates = merge_ai_region_updates(ai_updates, cv_updates)
 
             for path, value in ai_updates.items():
                 section, field = path.split(".", 1)
@@ -2007,7 +1988,10 @@ class Calibrator(ctk.CTkToplevel):
         all_keys = set(cv_keys) | set(ai_keys)
         priority = ("bar_search", "bite", "meter", "menu", "craft_btn",
                     "zone_track", "craft_button")
-        selected_key = next((key for key in priority if key in all_keys), None)
+        selected_key = first_reviewable_region_key({
+            **cv_updates,
+            **ai_updates,
+        })
 
         # Prefer the screenshot that actually contains the selected AI box;
         # otherwise show the matching stage capture, then fall back to the
