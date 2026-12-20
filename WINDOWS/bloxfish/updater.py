@@ -361,11 +361,13 @@ $backup = $target + '.previous'
 $temp = $target + '.update.tmp'
 $failed = $target + '.failed'
 $backupCreated = $false
+$parentClosed = $false
 try {{
     $parent = Get-Process -Id $originalProcessId -ErrorAction SilentlyContinue
     if ($null -ne $parent -and -not $parent.WaitForExit(60000)) {{
         throw 'The previous Fishing Macro process did not close in time.'
     }}
+    $parentClosed = $true
     if (-not (Test-Path -LiteralPath $staged -PathType Leaf)) {{
         throw 'The verified staged update is missing.'
     }}
@@ -429,7 +431,7 @@ try {{
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     }} catch {{}}
-    if (Test-Path -LiteralPath $target -PathType Leaf) {{
+    if ($parentClosed -and (Test-Path -LiteralPath $target -PathType Leaf)) {{
         try {{ Start-Process -FilePath $target -WorkingDirectory $folder | Out-Null }} catch {{}}
     }}
     exit 1
